@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 
@@ -13,12 +14,13 @@ import (
 	truesync "github.com/zkvault/vault/internal/sync"
 )
 
-// init binds cloud sync handlers to their registered Cobra commands.
+// init binds cloud sync and streaming handlers to their registered Cobra commands.
 func init() {
 	syncCmd.Run = runSync
 	pushCmd.Run = runPush
 	pullCmd.Run = runPull
 	lsCmd.Run = runList
+	catCmd.Run = runCat
 }
 
 // loadVaultKey parses VAULT_RECOVERY_CODE and applies the optional personal pepper.
@@ -34,7 +36,43 @@ func loadVaultKey(cfg *config.Config) ([]byte, error) {
 	return masterKey.DeriveVaultKey(cfg.PersonalPepper), nil
 }
 
-// runSync executes a 3-way bidirectional merge between the local folder and remote vault.
+// runCat streams a decrypted file or exact byte range straight to stdout without disk plaintext.
+func runCat(cmd *cobra.Command, args []string) {
+	cfg := config.LoadConfig()
+	vaultKey, err := loadVaultKey(cfg)
+	if err != nil {
+		slog.Error("Key loading failed", "error", err)
+		os.Exit(1)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	provider, err := truesync.NewProvider(ctx, cfg)
+	if err != nil {
+		slog.Error("Failed to initialize storage provider", "provider", cfg.StorageProvider, "error", err)
+		os.Exit(1)
+	}
+
+	pool := engine.NewPool(cfg.MaxWorkers)
+	pool.Start(ctx)
+	defer pool.Close()
+
+	syncer := truesync.NewSyncer(cfg, provider, vaultKey, pool)
+	rr, _, err := syncer.OpenPathRangeReader(ctx, args[0])
+	if err != nil {
+		slog.Error("Failed to open remote vault file", "path", args[0], "error", err)
+		os.Exit(1)
+	}
+	defer rr.Close()
+
+	_, err = rr.WriteRange(catOffset, catLength, os.Stdout)
+	if err != nil && err != io.EOF {
+		slog.Error("Failed streaming decrypted range", "path", args[0], "error", err)
+		os.Exit(1)
+	}
+}
+
 func runSync(cmd *cobra.Command, args []string) {
 	cfg := config.LoadConfig()
 	targetDir := cfg.VaultSyncPath
@@ -79,7 +117,6 @@ func runSync(cmd *cobra.Command, args []string) {
 	)
 }
 
-// runPush encrypts changed files, removes deleted files from remote storage, and updates manifest.zkv.
 func runPush(cmd *cobra.Command, args []string) {
 	cfg := config.LoadConfig()
 	targetDir := cfg.VaultSyncPath
@@ -121,7 +158,6 @@ func runPush(cmd *cobra.Command, args []string) {
 	)
 }
 
-// runPull downloads and decrypts missing or changed files from the remote vault.
 func runPull(cmd *cobra.Command, args []string) {
 	cfg := config.LoadConfig()
 	targetDir := cfg.VaultSyncPath
@@ -162,7 +198,6 @@ func runPull(cmd *cobra.Command, args []string) {
 	)
 }
 
-// runList shows decrypted manifest entries when a key is present, or raw opaque keys otherwise.
 func runList(cmd *cobra.Command, args []string) {
 	cfg := config.LoadConfig()
 	ctx, cancel := context.WithCancel(context.Background())

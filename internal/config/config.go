@@ -27,10 +27,16 @@ type Config struct {
 	VaultTempPath       string
 	VaultSyncPath       string
 	VaultManifestKey    string
+	MaxFileVersions     int
 	SyncPollIntervalSec int
 	SyncDebounceSec     int
 	SyncRemotePollSec   int
 	BenchmarkSizeMB     int
+	ServeAddr           string
+	ServeUsername       string
+	ServePassword       string
+	ServeMaxUploadMB    int
+	ServeMaxDownloadMB  int
 	StorageProvider     string
 	S3Endpoint          string
 	S3Bucket            string
@@ -48,7 +54,7 @@ func LoadConfig() *Config {
 
 	return &Config{
 		AppName:             getEnv("APP_NAME", "vault"),
-		AppTitle:            getEnv("APP_TITLE", "Zero-Knowledge Vault"),
+		AppTitle:            getEnv("APP_TITLE", "TrueSync"),
 		PersonalPepper:      os.Getenv("APP_PERSONAL_PEPPER"),
 		DefaultCipherSuite:  byte(getEnvInt("DEFAULT_CIPHER_SUITE", 1)),
 		MaxWorkers:          getEnvInt("MAX_WORKERS", 0),
@@ -59,10 +65,16 @@ func LoadConfig() *Config {
 		VaultTempPath:       getEnv("VAULT_TEMP_PATH", "./storage/temp"),
 		VaultSyncPath:       getEnv("VAULT_SYNC_PATH", "./sync"),
 		VaultManifestKey:    getEnv("VAULT_MANIFEST_KEY", "manifest.zkv"),
+		MaxFileVersions:     getEnvInt("MAX_FILE_VERSIONS", 5),
 		SyncPollIntervalSec: getEnvInt("SYNC_POLL_INTERVAL_SEC", 2),
 		SyncDebounceSec:     getEnvInt("SYNC_DEBOUNCE_SEC", 3),
 		SyncRemotePollSec:   getEnvInt("SYNC_REMOTE_POLL_SEC", 15),
 		BenchmarkSizeMB:     getEnvInt("BENCHMARK_SIZE_MB", 64),
+		ServeAddr:           getEnv("SERVE_ADDR", ":8080"),
+		ServeUsername:       getEnv("SERVE_USERNAME", "vault"),
+		ServePassword:       os.Getenv("SERVE_PASSWORD"),
+		ServeMaxUploadMB:    getEnvInt("SERVE_MAX_UPLOAD_MB", 0),
+		ServeMaxDownloadMB:  getEnvInt("SERVE_MAX_DOWNLOAD_MB", 0),
 		StorageProvider:     getEnv("STORAGE_PROVIDER", "local"),
 		S3Endpoint:          getEnv("S3_ENDPOINT", ""),
 		S3Bucket:            getEnv("S3_BUCKET", ""),
@@ -75,7 +87,6 @@ func LoadConfig() *Config {
 	}
 }
 
-// getEnv returns the environment variable value or fallback if unset.
 func getEnv(key, fallback string) string {
 	if value, ok := os.LookupEnv(key); ok {
 		return value
@@ -83,7 +94,6 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
-// getEnvInt parses an integer environment variable with fallback on error.
 func getEnvInt(key string, fallback int) int {
 	strValue := getEnv(key, "")
 	if strValue == "" {
@@ -97,7 +107,6 @@ func getEnvInt(key string, fallback int) int {
 	return value
 }
 
-// getEnvInt64 parses an int64 environment variable with fallback on error.
 func getEnvInt64(key string, fallback int64) int64 {
 	strValue := getEnv(key, "")
 	if strValue == "" {
@@ -111,7 +120,6 @@ func getEnvInt64(key string, fallback int64) int64 {
 	return value
 }
 
-// getEnvBool parses a boolean environment variable with fallback on error.
 func getEnvBool(key string, fallback bool) bool {
 	strValue := getEnv(key, "")
 	if strValue == "" {

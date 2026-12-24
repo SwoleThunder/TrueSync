@@ -26,11 +26,33 @@ type FileEntry struct {
 	SyncedAt  time.Time `json:"synced_at"`
 }
 
-// Manifest stores the full zero-knowledge index of vault files and opaque object IDs.
+// VersionEntry records an archived previous revision of a file.
+type VersionEntry struct {
+	ObjectKey  string    `json:"object_key"`
+	SHA256     string    `json:"sha256"`
+	Size       int64     `json:"size"`
+	ModTime    int64     `json:"mod_time"`
+	SyncedAt   time.Time `json:"synced_at"`
+	ArchivedAt time.Time `json:"archived_at"`
+}
+
+// TrashEntry holds a soft-deleted file until restored or permanently purged.
+type TrashEntry struct {
+	ID           string    `json:"id"`
+	OriginalPath string    `json:"original_path"`
+	Entry        FileEntry `json:"entry"`
+	DeletedAt    time.Time `json:"deleted_at"`
+}
+
+// Manifest stores the full zero-knowledge index of files, folders, favorites, versions, and trash.
 type Manifest struct {
-	Version   int                  `json:"version"`
-	UpdatedAt time.Time            `json:"updated_at"`
-	Files     map[string]FileEntry `json:"files"`
+	Version   int                       `json:"version"`
+	UpdatedAt time.Time                 `json:"updated_at"`
+	Files     map[string]FileEntry      `json:"files"`
+	Dirs      map[string]time.Time      `json:"dirs,omitempty"`
+	Favorites map[string]bool           `json:"favorites,omitempty"`
+	Versions  map[string][]VersionEntry `json:"versions,omitempty"`
+	Trash     map[string]TrashEntry     `json:"trash,omitempty"`
 }
 
 // NewManifest returns an initialized empty manifest.
@@ -39,6 +61,28 @@ func NewManifest() *Manifest {
 		Version:   1,
 		UpdatedAt: time.Now().UTC(),
 		Files:     make(map[string]FileEntry),
+		Dirs:      make(map[string]time.Time),
+		Favorites: make(map[string]bool),
+		Versions:  make(map[string][]VersionEntry),
+		Trash:     make(map[string]TrashEntry),
+	}
+}
+
+func initManifestMaps(m *Manifest) {
+	if m.Files == nil {
+		m.Files = make(map[string]FileEntry)
+	}
+	if m.Dirs == nil {
+		m.Dirs = make(map[string]time.Time)
+	}
+	if m.Favorites == nil {
+		m.Favorites = make(map[string]bool)
+	}
+	if m.Versions == nil {
+		m.Versions = make(map[string][]VersionEntry)
+	}
+	if m.Trash == nil {
+		m.Trash = make(map[string]TrashEntry)
 	}
 }
 
@@ -76,9 +120,7 @@ func DecryptManifest(ctx context.Context, vaultKey []byte, ciphertext []byte, po
 	if err := json.Unmarshal(plainBuf.Bytes(), &m); err != nil {
 		return nil, err
 	}
-	if m.Files == nil {
-		m.Files = make(map[string]FileEntry)
-	}
+	initManifestMaps(&m)
 	return &m, nil
 }
 
@@ -96,9 +138,7 @@ func LoadManifest(path string) (*Manifest, error) {
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
 	}
-	if m.Files == nil {
-		m.Files = make(map[string]FileEntry)
-	}
+	initManifestMaps(&m)
 	return &m, nil
 }
 

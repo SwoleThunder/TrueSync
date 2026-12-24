@@ -10,8 +10,8 @@ permissions:
   packages: write
 
 jobs:
-  binaries:
-    name: Build Cross-Platform Binaries
+  test:
+    name: Verify Tests Before Release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -22,54 +22,87 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Build release archives and checksums
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run race test suite
+        run: go test -race -v ./...
+
+  binaries:
+    name: Build Cross-Platform Binaries & Publish Release
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Compile release archives and SHA-256 checksums
         env:
-          TAG: ${GITHUB_REF_NAME}
+          TAG: ${{ github.ref_name }}
         run: |
           mkdir -p dist
-          for pair in "linux/amd64" "linux/arm64" "darwin/amd64" "darwin/arm64" "windows/amd64"; do
-            GOOS="${pair%/*}"
-            GOARCH="${pair#*/}"
+          TARGETS="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64"
+          for target in $TARGETS; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
             EXT=""
-            [ "$GOOS" = "windows" ] && EXT=".exe"
-            BIN="dist/vault-${GOOS}-${GOARCH}${EXT}"
-            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build \
+            if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+            OUT_NAME="truesync-${TAG}-${GOOS}-${GOARCH}"
+            STAGE_DIR="dist/${OUT_NAME}"
+            mkdir -p "${STAGE_DIR}"
+
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build \
               -ldflags="-X 'github.com/zkvault/vault/internal/config.Version=${TAG}' -s -w" \
-              -o "$BIN" ./cmd/vault
-            tar -czf "dist/vault-${TAG}-${GOOS}-${GOARCH}.tar.gz" -C dist "$(basename "$BIN")"
-            rm "$BIN"
+              -o "${STAGE_DIR}/truesync${EXT}" ./cmd/vault
+
+            cp README.md .env.example "${STAGE_DIR}/"
+
+            if [ "$GOOS" = "windows" ]; then
+              (cd dist && zip -rq "${OUT_NAME}.zip" "${OUT_NAME}")
+            else
+              tar -C dist -czf "dist/${OUT_NAME}.tar.gz" "${OUT_NAME}"
+            fi
+            rm -rf "${STAGE_DIR}"
           done
-          sha256sum dist/*.tar.gz > dist/checksums.txt
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -la dist/
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/*.tar.gz
-            dist/checksums.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" dist/* \
+            --title "TrueSync ${TAG}" \
+            --generate-notes
 
-  container:
-    name: Publish GHCR Container
+  docker:
+    name: Publish Container Image to GHCR
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push tagged image
         env:
-          TAG: ${GITHUB_REF_NAME}
-          OWNER_LC: ${{ github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          IMAGE="ghcr.io/${OWNER_LC,,}/truesync-vault"
+          echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Build and push image tags
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker build \
             --build-arg APP_NAME=vault \
+            --build-arg VERSION="${TAG}" \
             -t "${IMAGE}:${TAG}" \
             -t "${IMAGE}:latest" \
             .
