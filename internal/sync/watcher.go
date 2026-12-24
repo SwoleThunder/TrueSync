@@ -51,6 +51,9 @@ func (w *Watcher) Run(ctx context.Context, localDir string) error {
 		"remotePoll", w.remotePoll.String(),
 	)
 
+	lastRemoteETag := ""
+	hasLastRemoteETag := false
+
 	stats, err := w.syncer.Sync(ctx, localDir)
 	if err != nil {
 		slog.Error("Initial watch sync failed", "dir", localDir, "error", err)
@@ -63,6 +66,12 @@ func (w *Watcher) Run(ctx context.Context, localDir string) error {
 			"conflicts", stats.Conflicts,
 			"skipped", stats.Skipped,
 		)
+		if etag, exists, etagErr := w.syncer.RemoteManifestETag(ctx); etagErr == nil {
+			if exists {
+				lastRemoteETag = etag
+			}
+			hasLastRemoteETag = true
+		}
 	}
 
 	baseline, err := snapshotDir(localDir)
@@ -100,6 +109,18 @@ func (w *Watcher) Run(ctx context.Context, localDir string) error {
 			shouldSyncLocal := dirty && time.Since(lastChange) >= w.debounce
 			shouldSyncRemote := !dirty && time.Since(lastRemoteSync) >= w.remotePoll
 
+			// On idle remote polls, skip full manifest download/decryption if the remote ETag has not changed.
+			if shouldSyncRemote && !shouldSyncLocal && hasLastRemoteETag {
+				etag, exists, etagErr := w.syncer.RemoteManifestETag(ctx)
+				if etagErr == nil {
+					unchanged := (!exists && lastRemoteETag == "") || (exists && etag != "" && etag == lastRemoteETag)
+					if unchanged {
+						lastRemoteSync = time.Now()
+						continue
+					}
+				}
+			}
+
 			if shouldSyncLocal || shouldSyncRemote {
 				stats, err := w.syncer.Sync(ctx, localDir)
 				if err != nil {
@@ -116,6 +137,15 @@ func (w *Watcher) Run(ctx context.Context, localDir string) error {
 						"conflicts", stats.Conflicts,
 						"skipped", stats.Skipped,
 					)
+				}
+
+				if etag, exists, etagErr := w.syncer.RemoteManifestETag(ctx); etagErr == nil {
+					if exists {
+						lastRemoteETag = etag
+					} else {
+						lastRemoteETag = ""
+					}
+					hasLastRemoteETag = true
 				}
 
 				// Refresh baseline after sync so pulled changes do not trigger a follow-up cycle.

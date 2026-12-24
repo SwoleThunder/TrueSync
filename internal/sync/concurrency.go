@@ -5,18 +5,21 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"time"
+
+	"github.com/zkvault/vault/internal/providers"
 )
 
 type providerLocker interface {
 	AcquireLock(ctx context.Context, name string, ttl time.Duration) (func() error, error)
 }
 
-const maxManifestCommitRetries = 8
+const maxManifestCommitRetries = 16
 
 func generateCommitID() string {
 	host, _ := os.Hostname()
@@ -31,35 +34,69 @@ func generateCommitID() string {
 	return host + "-" + hex.EncodeToString(b[:])
 }
 
-// loadRemoteManifestRaw fetches and decrypts manifest.zkv without altering snapshot state.
-func (s *Syncer) loadRemoteManifestRaw(ctx context.Context) (*Manifest, bool, error) {
+// RemoteManifestETag returns the remote manifest's current ETag via a lightweight HEAD/Stat call.
+func (s *Syncer) RemoteManifestETag(ctx context.Context) (string, bool, error) {
 	exists, err := s.remoteObjectExists(ctx, s.manifestKey)
 	if err != nil {
-		return nil, false, err
+		return "", false, err
 	}
 	if !exists {
-		return NewManifest(), false, nil
+		return "", false, nil
+	}
+	info, err := s.provider.Stat(ctx, s.manifestKey)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return info.ETag, true, nil
+}
+
+// loadRemoteManifestWithETag captures the remote ETag before reading ciphertext so PutIfMatch
+// can never overwrite a newer revision written between Stat and Get.
+func (s *Syncer) loadRemoteManifestWithETag(ctx context.Context) (*Manifest, string, bool, error) {
+	exists, err := s.remoteObjectExists(ctx, s.manifestKey)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if !exists {
+		return NewManifest(), "", false, nil
+	}
+
+	info, err := s.provider.Stat(ctx, s.manifestKey)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return NewManifest(), "", false, nil
+		}
+		return nil, "", false, err
 	}
 
 	rc, err := s.provider.Get(ctx, s.manifestKey)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return NewManifest(), false, nil
+			return NewManifest(), "", false, nil
 		}
-		return nil, false, err
+		return nil, "", false, err
 	}
 	defer rc.Close()
 
 	ciphertext, err := io.ReadAll(rc)
 	if err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 
 	manifest, err := DecryptManifest(ctx, s.vaultKey, ciphertext, s.pool)
 	if err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
-	return manifest, true, nil
+	return manifest, info.ETag, true, nil
+}
+
+// loadRemoteManifestRaw fetches and decrypts manifest.zkv without altering snapshot state.
+func (s *Syncer) loadRemoteManifestRaw(ctx context.Context) (*Manifest, bool, error) {
+	m, _, hasRemote, err := s.loadRemoteManifestWithETag(ctx)
+	return m, hasRemote, err
 }
 
 // loadRemoteManifest loads manifest.zkv and records its snapshot baseline for optimistic merging.
@@ -72,7 +109,8 @@ func (s *Syncer) loadRemoteManifest(ctx context.Context) (*Manifest, bool, error
 	return m, hasRemote, nil
 }
 
-// saveRemoteManifest performs an optimistic reload -> 3-way merge -> write -> read-back verify loop.
+// saveRemoteManifest performs a reload -> 3-way merge -> conditional CAS write (If-Match / If-None-Match)
+// loop, falling back to Put + read-back verification if a storage backend lacks conditional writes.
 func (s *Syncer) saveRemoteManifest(ctx context.Context, local *Manifest) error {
 	if locker, ok := s.provider.(providerLocker); ok {
 		release, err := locker.AcquireLock(ctx, "manifest", 30*time.Second)
@@ -81,17 +119,21 @@ func (s *Syncer) saveRemoteManifest(ctx context.Context, local *Manifest) error 
 		}
 		defer release()
 	}
+
 	base := local.baseSnap
 	if base == nil {
 		base = NewManifest()
 	}
 
+	casPutter, useCAS := s.provider.(providers.ConditionalPutter)
+
 	for attempt := 0; attempt < maxManifestCommitRetries; attempt++ {
-		latest, hasLatest, err := s.loadRemoteManifestRaw(ctx)
+		latest, remoteETag, hasLatest, err := s.loadRemoteManifestWithETag(ctx)
 		if err != nil {
-			// Brief retry if a racing writer briefly disrupted read-back.
 			if attempt < maxManifestCommitRetries-1 {
-				time.Sleep(time.Duration(20*(attempt+1)) * time.Millisecond)
+				if err := waitCommitRetry(ctx, attempt); err != nil {
+					return err
+				}
 				continue
 			}
 			return fmt.Errorf("failed reloading remote manifest before commit: %w", err)
@@ -123,14 +165,44 @@ func (s *Syncer) saveRemoteManifest(ctx context.Context, local *Manifest) error 
 		if err != nil {
 			return err
 		}
+
+		// Primary path: atomic server-side compare-and-swap via ETag precondition.
+		if useCAS && (!hasLatest || remoteETag != "") {
+			expectedETag := ""
+			if hasLatest {
+				expectedETag = remoteETag
+			}
+			_, err := casPutter.PutIfMatch(ctx, s.manifestKey, bytes.NewReader(ciphertext), int64(len(ciphertext)), expectedETag)
+			if err == nil {
+				*local = *candidate.Clone()
+				local.baseSnap = candidate.Clone()
+				return nil
+			}
+			if errors.Is(err, providers.ErrPreconditionFailed) {
+				slog.Warn("Manifest conditional write conflicted with another device; retrying merge",
+					"attempt", attempt+1,
+					"commitID", commitID,
+				)
+				if err := waitCommitRetry(ctx, attempt); err != nil {
+					return err
+				}
+				continue
+			}
+			if errors.Is(err, providers.ErrNotSupported) {
+				slog.Warn("Storage backend does not support conditional writes; falling back to optimistic verify")
+				useCAS = false
+			} else {
+				return err
+			}
+		}
+
+		// Fallback path for backends without conditional write support: Put + read-back verification.
 		if err := s.provider.Put(ctx, s.manifestKey, bytes.NewReader(ciphertext), int64(len(ciphertext))); err != nil {
 			return err
 		}
 
-		// Verify our commit is the winning revision on storage (catches simultaneous blind overwrites).
 		verify, ok, err := s.loadRemoteManifestRaw(ctx)
 		if err == nil && ok && verify.WriterID == commitID && verify.Revision == nextRev {
-			// Sync merged result & fresh baseline back into caller's manifest struct.
 			*local = *candidate.Clone()
 			local.baseSnap = candidate.Clone()
 			return nil
@@ -140,17 +212,25 @@ func (s *Syncer) saveRemoteManifest(ctx context.Context, local *Manifest) error 
 			"attempt", attempt+1,
 			"commitID", commitID,
 		)
-		var jitter [1]byte
-		_, _ = io.ReadFull(rand.Reader, jitter[:])
-		wait := time.Duration(15+int(jitter[0]%45)+(attempt*15)) * time.Millisecond
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(wait):
+		if err := waitCommitRetry(ctx, attempt); err != nil {
+			return err
 		}
 	}
 
 	return fmt.Errorf("failed to commit manifest after %d concurrent retries", maxManifestCommitRetries)
+}
+
+// waitCommitRetry pauses with randomized jitter to break lockstep retries between racing devices.
+func waitCommitRetry(ctx context.Context, attempt int) error {
+	var jitter [1]byte
+	_, _ = io.ReadFull(rand.Reader, jitter[:])
+	wait := time.Duration(15+int(jitter[0]%45)+(attempt*15)) * time.Millisecond
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(wait):
+		return nil
+	}
 }
 
 // MergeManifests performs a zero-data-loss 3-way merge of (base -> local) onto remote.
