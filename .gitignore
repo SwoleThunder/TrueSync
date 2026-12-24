@@ -1,1 +1,35 @@
+# Environment & secrets (never commit real .env files or keys)
 .env
+.env.*
+!.env.example
+*.key
+*.pem
+*.recovery
+*.zkv
+
+# Local vault storage, test data, and databases (keep golden fixtures tracked)
+/storage/
+/vault-data/
+/data/
+/tmp/
+*.db
+*.db-shm
+*.db-wal
+!tests/fixtures/**
+
+# Go binaries, coverage, and build outputs
+/bin/
+/dist/
+/vault
+/truesync
+*.exe
+*.out
+*.test
+coverage.txt
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

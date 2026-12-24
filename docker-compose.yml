@@ -1,0 +1,18 @@
+services:
+  vault:
+    # Build container using portable APP_NAME from .env
+    build:
+      context: .
+      args:
+        - APP_NAME=${APP_NAME:-vault}
+    container_name: ${APP_NAME:-vault}
+    restart: unless-stopped
+    # Load runtime settings strictly from local .env file
+    env_file:
+      - .env
+    # Persist encrypted vault data and temp staging outside container
+    volumes:
+      - ${VAULT_HOST_STORAGE_PATH:-./storage}:/app/storage
+    # Prevent privilege escalation inside container
+    security_opt:
+      - no-new-privileges:true
