@@ -259,7 +259,7 @@ func (s *Server) handleSessionCreateKeyfile(w http.ResponseWriter, r *http.Reque
 func (s *Server) buildWebDAV(syncer *truesync.Syncer) *webdav.Handler {
 	return &webdav.Handler{
 		Prefix:     "/dav",
-		FileSystem: NewVaultFS(syncer, &s.mu),
+		FileSystem: NewVaultFSWithAnalytics(syncer, &s.mu, s.analytics),
 		LockSystem: webdav.NewMemLS(),
 		Logger: func(r *http.Request, err error) {
 			if err != nil {

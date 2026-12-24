@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	_ "embed"
@@ -34,6 +35,7 @@ type Server struct {
 	cfg          *config.Config
 	provider     providers.Provider
 	pool         *engine.Pool
+	analytics    *Analytics
 	sessionMu    sync.RWMutex
 	vaultKey     []byte
 	lastActivity atomic.Int64
@@ -53,7 +55,10 @@ func New(cfg *config.Config, syncer *truesync.Syncer) *Server {
 }
 
 func newBaseServer(cfg *config.Config) *Server {
-	s := &Server{cfg: cfg}
+	s := &Server{
+		cfg:       cfg,
+		analytics: NewAnalytics(),
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealth)
 	s.registerSessionRoutes(mux)
@@ -77,6 +82,8 @@ func newBaseServer(cfg *config.Config) *Server {
 	s.registerMaintenanceRoutes(mux)
 	s.registerPairingRoutes(mux)
 	s.registerKeyRoutes(mux)
+	s.registerAnalyticsRoutes(mux)
+	s.registerProviderRoutes(mux)
 	mux.Handle("/api/file", vaultRoute(s.handleDelete))
 	mux.Handle("/", s.authMiddleware(http.HandlerFunc(s.handleUI)))
 
@@ -179,7 +186,8 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(uiIndexHTML)
+	html := bytes.Replace(uiIndexHTML, []byte("</body>"), []byte("  <script src=\"/assets/settings.js\"></script>\n</body>"), 1)
+	_, _ = w.Write(html)
 }
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
@@ -308,7 +316,7 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]string{"path": cleanPath})
 }
 
-// handleDownload streams decrypted chunks on demand via ZKV1 RangeReader with ETag/If-Range support.
+// handleDownload streams decrypted chunks on demand via ZKV1 RangeReader with ETag/If-Range and live telemetry.
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -345,6 +353,13 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rr.Close()
 
+	source := "http-download"
+	if r.URL.Query().Get("inline") == "1" {
+		source = "http-stream"
+	}
+	trackedRS, finish := s.analytics.TrackReadSeeker(rr, relPath, source, entry.Size)
+	defer finish()
+
 	fileName := strings.ReplaceAll(path.Base(relPath), `"`, "")
 	disposition := "attachment"
 	if r.URL.Query().Get("inline") == "1" {
@@ -366,7 +381,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		modTime = time.Now().UTC()
 	}
 
-	http.ServeContent(w, r, fileName, modTime, rr)
+	http.ServeContent(w, r, fileName, modTime, trackedRS)
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
@@ -393,7 +408,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		entry, err := s.syncer.EncryptAndUploadStream(r.Context(), r.Body, r.ContentLength)
+		trackedBody, finish := s.analytics.TrackReader(r.Body, targetPath, "http-upload", r.ContentLength)
+		entry, err := s.syncer.EncryptAndUploadStream(r.Context(), trackedBody, r.ContentLength)
+		finish()
 		if err != nil {
 			slog.Error("Streaming upload failed", "path", targetPath, "error", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -445,7 +462,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				if relName == "" {
 					relName = part.FileName()
 				}
-				entry, upErr := s.syncer.EncryptAndUploadStream(r.Context(), part, -1)
+				trackedPart, finish := s.analytics.TrackReader(part, relName, "http-upload", -1)
+				entry, upErr := s.syncer.EncryptAndUploadStream(r.Context(), trackedPart, -1)
+				finish()
 				_ = part.Close()
 				if upErr != nil {
 					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": upErr.Error()})

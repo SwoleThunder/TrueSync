@@ -17,15 +17,22 @@ import (
 
 // VaultFS implements webdav.FileSystem backed by TrueSync's encrypted manifest and opaque blobs.
 type VaultFS struct {
-	syncer *truesync.Syncer
-	mu     *sync.Mutex
+	syncer    *truesync.Syncer
+	mu        *sync.Mutex
+	analytics *Analytics
 }
 
 // NewVaultFS creates a mutex-coordinated WebDAV filesystem over an encrypted vault.
 func NewVaultFS(syncer *truesync.Syncer, mu *sync.Mutex) *VaultFS {
+	return NewVaultFSWithAnalytics(syncer, mu, nil)
+}
+
+// NewVaultFSWithAnalytics creates a WebDAV filesystem instrumented with live streaming telemetry.
+func NewVaultFSWithAnalytics(syncer *truesync.Syncer, mu *sync.Mutex, analytics *Analytics) *VaultFS {
 	return &VaultFS{
-		syncer: syncer,
-		mu:     mu,
+		syncer:    syncer,
+		mu:        mu,
+		analytics: analytics,
 	}
 }
 
@@ -329,23 +336,24 @@ func (fs *VaultFS) listChildrenLocked(manifest *truesync.Manifest, parentRel str
 
 // davFile implements webdav.File using lazy RangeReader streaming for reads and memory buffers for writes.
 type davFile struct {
-	fs        *VaultFS
-	ctx       context.Context
-	relPath   string
-	name      string
-	isDir     bool
-	writable  bool
-	streaming bool
-	entry     truesync.FileEntry
-	rr        *v1.RangeReader
-	size      int64
-	etag      string
-	buf       []byte
-	pos       int64
-	modTime   time.Time
-	children  []os.FileInfo
-	dirPos    int
-	closed    bool
+	fs           *VaultFS
+	ctx          context.Context
+	relPath      string
+	name         string
+	isDir        bool
+	writable     bool
+	streaming    bool
+	entry        truesync.FileEntry
+	rr           *v1.RangeReader
+	streamHandle *StreamHandle
+	size         int64
+	etag         string
+	buf          []byte
+	pos          int64
+	modTime      time.Time
+	children     []os.FileInfo
+	dirPos       int
+	closed       bool
 }
 
 func (f *davFile) Read(p []byte) (int, error) {
@@ -371,9 +379,15 @@ func (f *davFile) Read(p []byte) (int, error) {
 				}
 			}
 			f.rr = rr
+			if f.fs.analytics != nil {
+				f.streamHandle = f.fs.analytics.StartStream(f.relPath, "webdav", "decrypt", f.size)
+			}
 		}
 		n, err := f.rr.Read(p)
 		f.pos += int64(n)
+		if n > 0 && f.streamHandle != nil {
+			f.streamHandle.RecordBytes(n)
+		}
 		return n, err
 	}
 	if f.pos >= int64(len(f.buf)) {
@@ -482,6 +496,10 @@ func (f *davFile) Close() error {
 		return nil
 	}
 	f.closed = true
+	if f.streamHandle != nil {
+		f.streamHandle.Close()
+		f.streamHandle = nil
+	}
 	if f.rr != nil {
 		err := f.rr.Close()
 		f.rr = nil
@@ -495,6 +513,9 @@ func (f *davFile) Close() error {
 	defer f.fs.mu.Unlock()
 
 	_, err := f.fs.syncer.PutBytes(f.ctx, f.relPath, f.buf)
+	if err == nil && f.fs.analytics != nil {
+		f.fs.analytics.RecordOneShotBytes("encrypt", int64(len(f.buf)))
+	}
 	return err
 }
 
