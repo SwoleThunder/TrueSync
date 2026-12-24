@@ -118,6 +118,32 @@
     }
   }
 
+
+  async function loadStatus() {
+    const row = $('runDoctorBtn')?.closest('.settings-row');
+    if (!row) return;
+    let statusRow = $('manifestStatusRow');
+    if (!statusRow) {
+      statusRow = document.createElement('div');
+      statusRow.id = 'manifestStatusRow';
+      statusRow.className = 'settings-row';
+      statusRow.innerHTML = '<div class="kv-grid" id="manifestStatusGrid" style="width:100%;"></div>';
+      row.parentNode.insertBefore(statusRow, row);
+    }
+    try {
+      const res = await fetch('/api/status');
+      if (!res.ok) return;
+      const st = await res.json();
+      const { escapeHtml, formatDate } = ui();
+      $('manifestStatusGrid').innerHTML = `
+        <div class="kv-key">Manifest Revision</div><div class="kv-val mono">rev #${st.revision}</div>
+        <div class="kv-key">Last Writer ID</div><div class="kv-val mono">${escapeHtml(st.writer_id || '—')}</div>
+        <div class="kv-key">Last Commit</div><div class="kv-val">${escapeHtml(formatDate(st.updated_at))}</div>
+        <div class="kv-key">Versions / Trash</div><div class="kv-val">${st.archived_versions} archived · ${st.trash_items} in trash</div>
+      `;
+    } catch (_) {}
+  }
+
   function bindEvents() {
     $('trashRefreshBtn')?.addEventListener('click', loadTrash);
 
@@ -177,6 +203,8 @@
     $('runGCApplyBtn')?.addEventListener('click', () => runGC(true));
   }
 
-  window.TrueSyncMaintenance = { loadTrash, openVersions, runDoctor, runGC };
+  window.TrueSyncMaintenance = { loadTrash, openVersions, runDoctor, runGC, loadStatus };
   bindEvents();
+  loadStatus();
+  document.querySelector('[data-view="settings"]')?.addEventListener('click', loadStatus);
 })();

@@ -23,78 +23,78 @@ func NewLocalProvider(root string) (*LocalProvider, error) {
 	return &LocalProvider{root: root}, nil
 }
 
-// fullPath resolves a storage key relative to the provider root.
 func (p *LocalProvider) fullPath(key string) string {
 	return filepath.Join(p.root, key)
 }
 
-// Put writes an object stream to disk, creating parent directories as needed.
+// Put writes an object atomically via a temp file and os.Rename so concurrent readers never see partial writes.
 func (p *LocalProvider) Put(ctx context.Context, key string, reader io.Reader, size int64) error {
-	path := p.fullPath(key)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	destPath := p.fullPath(key)
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 
-	f, err := os.Create(path)
+	tmp, err := os.CreateTemp(dir, ".put-*.tmp")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	tmpPath := tmp.Name()
 
-	_, err = io.Copy(f, reader)
-	return err
+	if _, err := io.Copy(tmp, reader); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, destPath)
 }
 
-// Get opens an object for full sequential reading.
 func (p *LocalProvider) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	return os.Open(p.fullPath(key))
 }
 
-// GetRange opens an object bounded to an inclusive byte range for streaming reads.
 func (p *LocalProvider) GetRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, error) {
 	f, err := os.Open(p.fullPath(key))
 	if err != nil {
 		return nil, err
 	}
-
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
 		f.Close()
 		return nil, err
 	}
-
 	return &rangeReadCloser{
 		SectionReader: io.NewSectionReader(f, start, end-start+1),
 		closer:        f,
 	}, nil
 }
 
-// rangeReadCloser pairs a bounded SectionReader with the underlying file closer.
 type rangeReadCloser struct {
 	*io.SectionReader
 	closer io.Closer
 }
 
-// Close releases the underlying file handle.
-func (r *rangeReadCloser) Close() error {
-	return r.closer.Close()
-}
+func (r *rangeReadCloser) Close() error { return r.closer.Close() }
 
-// List walks the provider root and returns all file keys matching the prefix.
 func (p *LocalProvider) List(ctx context.Context, prefix string) ([]string, error) {
 	var keys []string
 	err := filepath.Walk(p.root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			return err
 		}
-		if info.IsDir() {
+		if info.IsDir() || strings.HasPrefix(info.Name(), ".put-") {
 			return nil
 		}
-
 		rel, err := filepath.Rel(p.root, path)
 		if err != nil {
 			return err
 		}
-
 		if strings.HasPrefix(rel, prefix) {
 			keys = append(keys, rel)
 		}
@@ -103,19 +103,14 @@ func (p *LocalProvider) List(ctx context.Context, prefix string) ([]string, erro
 	return keys, err
 }
 
-// Delete removes an object from local storage.
 func (p *LocalProvider) Delete(ctx context.Context, key string) error {
 	return os.Remove(p.fullPath(key))
 }
 
-// Stat retrieves basic metadata for a stored object.
 func (p *LocalProvider) Stat(ctx context.Context, key string) (providers.ObjectInfo, error) {
 	info, err := os.Stat(p.fullPath(key))
 	if err != nil {
 		return providers.ObjectInfo{}, err
 	}
-	return providers.ObjectInfo{
-		Key:  key,
-		Size: info.Size(),
-	}, nil
+	return providers.ObjectInfo{Key: key, Size: info.Size()}, nil
 }

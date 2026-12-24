@@ -47,12 +47,16 @@ type TrashEntry struct {
 // Manifest stores the full zero-knowledge index of files, folders, favorites, versions, and trash.
 type Manifest struct {
 	Version   int                       `json:"version"`
+	Revision  uint64                    `json:"revision"`
+	WriterID  string                    `json:"writer_id,omitempty"`
 	UpdatedAt time.Time                 `json:"updated_at"`
 	Files     map[string]FileEntry      `json:"files"`
 	Dirs      map[string]time.Time      `json:"dirs,omitempty"`
 	Favorites map[string]bool           `json:"favorites,omitempty"`
 	Versions  map[string][]VersionEntry `json:"versions,omitempty"`
 	Trash     map[string]TrashEntry     `json:"trash,omitempty"`
+
+	baseSnap *Manifest // Deep clone captured when loaded from remote for optimistic 3-way merge
 }
 
 // NewManifest returns an initialized empty manifest.
@@ -167,4 +171,40 @@ func HashFile(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// Clone returns a deep copy of the manifest (excluding baseSnap).
+func (m *Manifest) Clone() *Manifest {
+	if m == nil {
+		return NewManifest()
+	}
+	c := &Manifest{
+		Version:   m.Version,
+		Revision:  m.Revision,
+		WriterID:  m.WriterID,
+		UpdatedAt: m.UpdatedAt,
+		Files:     make(map[string]FileEntry, len(m.Files)),
+		Dirs:      make(map[string]time.Time, len(m.Dirs)),
+		Favorites: make(map[string]bool, len(m.Favorites)),
+		Versions:  make(map[string][]VersionEntry, len(m.Versions)),
+		Trash:     make(map[string]TrashEntry, len(m.Trash)),
+	}
+	for k, v := range m.Files {
+		c.Files[k] = v
+	}
+	for k, v := range m.Dirs {
+		c.Dirs[k] = v
+	}
+	for k, v := range m.Favorites {
+		c.Favorites[k] = v
+	}
+	for k, v := range m.Versions {
+		cp := make([]VersionEntry, len(v))
+		copy(cp, v)
+		c.Versions[k] = cp
+	}
+	for k, v := range m.Trash {
+		c.Trash[k] = v
+	}
+	return c
 }

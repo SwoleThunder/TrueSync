@@ -19,6 +19,7 @@ func (s *Server) registerMaintenanceRoutes(mux *http.ServeMux) {
 	mux.Handle("/api/trash/empty", s.authMiddleware(http.HandlerFunc(s.handleTrashEmpty)))
 	mux.Handle("/api/versions", s.authMiddleware(http.HandlerFunc(s.handleVersionsList)))
 	mux.Handle("/api/versions/restore", s.authMiddleware(http.HandlerFunc(s.handleVersionRestore)))
+	mux.Handle("/api/status", s.authMiddleware(http.HandlerFunc(s.handleStatus)))
 	mux.Handle("/api/doctor", s.authMiddleware(http.HandlerFunc(s.handleDoctor)))
 	mux.Handle("/api/gc", s.authMiddleware(http.HandlerFunc(s.handleGC)))
 	mux.Handle("/assets/maintenance.js", s.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -187,4 +188,19 @@ func (s *Server) handleGC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	st, err := s.syncer.Status(r.Context())
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }

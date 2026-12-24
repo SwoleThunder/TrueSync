@@ -1,7 +1,6 @@
 package sync
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -137,7 +136,9 @@ func (s *Syncer) Sync(ctx context.Context, localDir string) (SyncStats, error) {
 	}
 	sort.Strings(allPaths)
 
-	merged := NewManifest()
+	merged := remote.Clone()
+	merged.Files = make(map[string]FileEntry)
+	merged.baseSnap = remote.baseSnap
 	cleanBase := filepath.Clean(localDir)
 	var obsoleteKeys []string
 	remoteDirty := false
@@ -561,43 +562,6 @@ func uniqueConflictPath(relSlash string, now time.Time, localFiles map[string]lo
 		}
 		candidate = fmt.Sprintf("%s.conflict-%s-%d%s", base, stamp, i, ext)
 	}
-}
-
-// loadRemoteManifest fetches and decrypts manifest.zkv if present in the storage backend.
-func (s *Syncer) loadRemoteManifest(ctx context.Context) (*Manifest, bool, error) {
-	exists, err := s.remoteObjectExists(ctx, s.manifestKey)
-	if err != nil {
-		return nil, false, err
-	}
-	if !exists {
-		return NewManifest(), false, nil
-	}
-
-	rc, err := s.provider.Get(ctx, s.manifestKey)
-	if err != nil {
-		return nil, false, err
-	}
-	defer rc.Close()
-
-	ciphertext, err := io.ReadAll(rc)
-	if err != nil {
-		return nil, false, err
-	}
-
-	manifest, err := DecryptManifest(ctx, s.vaultKey, ciphertext, s.pool)
-	if err != nil {
-		return nil, false, err
-	}
-	return manifest, true, nil
-}
-
-// saveRemoteManifest encrypts and uploads manifest.zkv to the storage backend.
-func (s *Syncer) saveRemoteManifest(ctx context.Context, manifest *Manifest) error {
-	ciphertext, err := EncryptManifest(ctx, s.vaultKey, manifest, s.cfg.ChunkSizeSmall, s.cfg.DefaultCipherSuite, s.pool)
-	if err != nil {
-		return err
-	}
-	return s.provider.Put(ctx, s.manifestKey, bytes.NewReader(ciphertext), int64(len(ciphertext)))
 }
 
 // remoteObjectExists checks via backend-agnostic List whether a key exists remotely.
