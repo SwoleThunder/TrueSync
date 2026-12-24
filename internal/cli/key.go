@@ -10,11 +10,12 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/zkvault/vault/internal/config"
 	"github.com/zkvault/vault/internal/crypto"
+	"golang.org/x/term"
 )
 
 var (
-	keyfileOutPath   string
-	keyFromRecovery  bool
+	keyfileOutPath    string
+	keyFromRecovery   bool
 	keyForceOverwrite bool
 )
 
@@ -44,12 +45,43 @@ func readSecretEnvOrPrompt(envKey, prompt string) (string, error) {
 		return val, nil
 	}
 	fmt.Fprint(os.Stderr, prompt)
+	fd := int(os.Stdin.Fd())
+	if term.IsTerminal(fd) {
+		raw, err := term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return "", fmt.Errorf("failed reading secret: %w", err)
+		}
+		return string(raw), nil
+	}
 	reader := bufio.NewReader(os.Stdin)
 	line, err := reader.ReadString('\n')
 	if err != nil && line == "" {
 		return "", fmt.Errorf("missing %s and failed reading stdin: %w", envKey, err)
 	}
 	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// readConfirmedPassphrase reads a passphrase twice interactively to prevent typos (bypassed when envKey is set).
+func readConfirmedPassphrase(envKey, prompt, confirmPrompt string) (string, error) {
+	if val := os.Getenv(envKey); val != "" {
+		return val, nil
+	}
+	first, err := readSecretEnvOrPrompt("", prompt)
+	if err != nil {
+		return "", err
+	}
+	if len(first) < 8 {
+		return "", fmt.Errorf("passphrase must be at least 8 characters")
+	}
+	second, err := readSecretEnvOrPrompt("", confirmPrompt)
+	if err != nil {
+		return "", err
+	}
+	if first != second {
+		return "", fmt.Errorf("passphrases do not match")
+	}
+	return first, nil
 }
 
 // loadMasterKeyFromConfig resolves MasterKey from VAULT_RECOVERY_CODE or VAULT_KEYFILE_PATH + VAULT_PASSPHRASE.
@@ -111,9 +143,13 @@ var keyCreateCmd = &cobra.Command{
 		}
 		defer clear(masterKey)
 
-		passphrase, err := readSecretEnvOrPrompt("VAULT_PASSPHRASE", "New Keyfile Passphrase (min 8 chars): ")
+		passphrase, err := readConfirmedPassphrase(
+			"VAULT_PASSPHRASE",
+			"New Keyfile Passphrase (min 8 chars): ",
+			"Confirm Keyfile Passphrase: ",
+		)
 		if err != nil {
-			slog.Error("Failed reading passphrase", "error", err)
+			slog.Error("Passphrase input failed", "error", err)
 			os.Exit(1)
 		}
 
@@ -172,15 +208,12 @@ var rekeyCmd = &cobra.Command{
 		cfg := config.LoadConfig()
 		path := resolveKeyfilePath(cfg, keyfileOutPath)
 
-		var masterKey crypto.MasterKey
-		var createdAt = config.Version // placeholder unused; preserve original CreatedAt below
-		_ = createdAt
-
-		var origCreatedAt *crypto.Keyfile
+		var origKF *crypto.Keyfile
 		if existingKF, err := crypto.LoadKeyfile(path); err == nil {
-			origCreatedAt = existingKF
+			origKF = existingKF
 		}
 
+		var masterKey crypto.MasterKey
 		if recoveryCode := os.Getenv("VAULT_RECOVERY_CODE"); recoveryCode != "" {
 			mk, err := crypto.ParseRecoveryCode(recoveryCode)
 			if err != nil {
@@ -189,7 +222,7 @@ var rekeyCmd = &cobra.Command{
 			}
 			masterKey = mk
 		} else {
-			if origCreatedAt == nil {
+			if origKF == nil {
 				slog.Error("Keyfile not found and VAULT_RECOVERY_CODE not set", "path", path)
 				os.Exit(1)
 			}
@@ -198,7 +231,7 @@ var rekeyCmd = &cobra.Command{
 				slog.Error("Failed reading current passphrase", "error", err)
 				os.Exit(1)
 			}
-			mk, err := crypto.OpenKeyfile(origCreatedAt, oldPass)
+			mk, err := crypto.OpenKeyfile(origKF, oldPass)
 			if err != nil {
 				slog.Error("Current passphrase failed", "error", err)
 				os.Exit(1)
@@ -207,9 +240,13 @@ var rekeyCmd = &cobra.Command{
 		}
 		defer clear(masterKey)
 
-		newPass, err := readSecretEnvOrPrompt("VAULT_NEW_PASSPHRASE", "New Keyfile Passphrase (min 8 chars): ")
+		newPass, err := readConfirmedPassphrase(
+			"VAULT_NEW_PASSPHRASE",
+			"New Keyfile Passphrase (min 8 chars): ",
+			"Confirm New Passphrase: ",
+		)
 		if err != nil {
-			slog.Error("Failed reading new passphrase", "error", err)
+			slog.Error("New passphrase input failed", "error", err)
 			os.Exit(1)
 		}
 
@@ -218,8 +255,8 @@ var rekeyCmd = &cobra.Command{
 			slog.Error("Failed sealing rotated keyfile", "error", err)
 			os.Exit(1)
 		}
-		if origCreatedAt != nil && !origCreatedAt.CreatedAt.IsZero() {
-			newKF.CreatedAt = origCreatedAt.CreatedAt
+		if origKF != nil && !origKF.CreatedAt.IsZero() {
+			newKF.CreatedAt = origKF.CreatedAt
 		}
 		if err := crypto.SaveKeyfile(path, newKF); err != nil {
 			slog.Error("Failed saving rotated keyfile", "path", path, "error", err)

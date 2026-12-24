@@ -148,3 +148,73 @@ func TestSessionLockedBootKeyfileUnlockAndLock(t *testing.T) {
 		t.Fatalf("expected 423 Locked after manual lock, got %d", res.StatusCode)
 	}
 }
+
+func TestFirstRunSetupCreateAndUnlock(t *testing.T) {
+	tmpRoot := t.TempDir()
+	remoteDir := filepath.Join(tmpRoot, "remote")
+	keyfilePath := filepath.Join(tmpRoot, "vault.key")
+
+	cfg := &config.Config{
+		AppTitle:             "TrueSync",
+		DefaultCipherSuite:   v1.CipherAESGCM,
+		MaxWorkers:           2,
+		ChunkSizeSmall:       1024 * 1024,
+		ChunkSizeLarge:       4 * 1024 * 1024,
+		LargeFileThreshold:   100 * 1024 * 1024,
+		VaultStoragePath:     filepath.Join(tmpRoot, "state"),
+		VaultTempPath:        filepath.Join(tmpRoot, "temp"),
+		VaultManifestKey:     "manifest.zkv",
+		VaultKeyfilePath:     keyfilePath,
+		ServeIdleLockMinutes: 30,
+		StorageProvider:      "local",
+	}
+
+	provider, err := local.NewLocalProvider(remoteDir)
+	if err != nil {
+		t.Fatalf("init local provider: %v", err)
+	}
+	ctx := context.Background()
+	pool := engine.NewPool(2)
+	pool.Start(ctx)
+	defer pool.Close()
+
+	srv := server.NewSessionServer(cfg, provider, pool, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := ts.Client()
+
+	// 1. Run first-run setup in "create" mode: creates vault.key, returns recoveryCode, and unlocks session.
+	res, err := client.Post(ts.URL+"/api/session/setup", "application/json", strings.NewReader(`{"mode":"create","passphrase":"brand-new-passphrase"}`))
+	if err != nil || res.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on /api/session/setup, got %v (err=%v)", res, err)
+	}
+	var setupResp struct {
+		Locked       bool   `json:"locked"`
+		RecoveryCode string `json:"recoveryCode"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&setupResp)
+	res.Body.Close()
+
+	if setupResp.Locked || setupResp.RecoveryCode == "" {
+		t.Fatalf("unexpected setup response: %+v", setupResp)
+	}
+	if !crypto.KeyfileExists(keyfilePath) {
+		t.Fatal("expected vault.key to be created by /api/session/setup")
+	}
+
+	// 2. Second setup attempt must be rejected with 409 Conflict.
+	res, _ = client.Post(ts.URL+"/api/session/setup", "application/json", strings.NewReader(`{"mode":"create","passphrase":"another-passphrase"}`))
+	res.Body.Close()
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on repeat setup, got %d", res.StatusCode)
+	}
+
+	// 3. Lock and unlock with the new passphrase.
+	res, _ = client.Post(ts.URL+"/api/session/lock", "application/json", strings.NewReader(`{}`))
+	res.Body.Close()
+	res, _ = client.Post(ts.URL+"/api/session/unlock", "application/json", strings.NewReader(`{"passphrase":"brand-new-passphrase"}`))
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 unlocking with setup passphrase, got %d", res.StatusCode)
+	}
+}

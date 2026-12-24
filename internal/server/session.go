@@ -119,6 +119,7 @@ func (s *Server) registerSessionRoutes(mux *http.ServeMux) {
 	mux.Handle("/api/session/unlock", s.authMiddleware(http.HandlerFunc(s.handleSessionUnlock)))
 	mux.Handle("/api/session/lock", s.authMiddleware(http.HandlerFunc(s.handleSessionLock)))
 	mux.Handle("/api/session/keyfile", s.authMiddleware(http.HandlerFunc(s.handleSessionCreateKeyfile)))
+	mux.Handle("/api/session/setup", s.authMiddleware(http.HandlerFunc(s.handleSessionSetup)))
 	mux.Handle("/assets/session.js", s.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		_, _ = w.Write(uiSessionJS)
@@ -136,9 +137,16 @@ func (s *Server) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 		exp := time.Unix(s.lastActivity.Load(), 0).Add(time.Duration(s.cfg.ServeIdleLockMinutes) * time.Minute).UTC()
 		expiresAt = exp.Format(time.RFC3339)
 	}
+	hasManifest := false
+	if s.provider != nil {
+		if _, err := s.provider.Stat(r.Context(), s.cfg.VaultManifestKey); err == nil {
+			hasManifest = true
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"locked":          locked,
 		"hasKeyfile":      crypto.KeyfileExists(s.cfg.VaultKeyfilePath),
+		"hasManifest":     hasManifest,
 		"keyfilePath":     s.cfg.VaultKeyfilePath,
 		"idleLockMinutes": s.cfg.ServeIdleLockMinutes,
 		"canLock":         s.provider != nil,
@@ -259,4 +267,86 @@ func (s *Server) buildWebDAV(syncer *truesync.Syncer) *webdav.Handler {
 			}
 		},
 	}
+}
+
+// handleSessionSetup runs first-time vault initialization or recovery-code import, saves vault.key, and unlocks.
+func (s *Server) handleSessionSetup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.provider == nil || s.pool == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Session setup not available"})
+		return
+	}
+	if crypto.KeyfileExists(s.cfg.VaultKeyfilePath) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "vault.key already exists; unlock with your passphrase instead"})
+		return
+	}
+
+	var req struct {
+		Mode         string `json:"mode"` // "create" | "import"
+		RecoveryCode string `json:"recoveryCode"`
+		Passphrase   string `json:"passphrase"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+		return
+	}
+
+	hasManifest := false
+	if _, err := s.provider.Stat(r.Context(), s.cfg.VaultManifestKey); err == nil {
+		hasManifest = true
+	}
+
+	var mk crypto.MasterKey
+	var err error
+	if req.Mode == "import" || strings.TrimSpace(req.RecoveryCode) != "" {
+		mk, err = crypto.ParseRecoveryCode(strings.TrimSpace(req.RecoveryCode))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid recovery code"})
+			return
+		}
+	} else {
+		if hasManifest {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "An encrypted vault already exists in storage; choose Import Existing Recovery Code"})
+			return
+		}
+		mk, err = crypto.GenerateMasterKey()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to generate master key"})
+			return
+		}
+	}
+	defer clear(mk)
+
+	vaultKey := mk.DeriveVaultKey(s.cfg.PersonalPepper)
+	defer clear(vaultKey)
+
+	// If importing into an existing vault, verify the key decrypts manifest.zkv before saving vault.key.
+	if hasManifest {
+		probe := truesync.NewSyncer(s.cfg, s.provider, append([]byte(nil), vaultKey...), s.pool)
+		if _, err := probe.ManifestSnapshot(r.Context()); err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Recovery code does not match the existing encrypted vault"})
+			return
+		}
+	}
+
+	kf, err := crypto.SealKeyfile(mk, req.Passphrase)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := crypto.SaveKeyfile(s.cfg.VaultKeyfilePath, kf); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	s.activateVaultKey(vaultKey)
+	slog.Info("Completed first-run vault setup and unlocked session", "path", s.cfg.VaultKeyfilePath)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"locked":       false,
+		"recoveryCode": mk.ToRecoveryCode(),
+		"keyfilePath":  s.cfg.VaultKeyfilePath,
+	})
 }
