@@ -15,38 +15,54 @@ type fileMeta struct {
 	ModTime int64
 }
 
-// Watcher monitors a local directory and triggers debounced zero-knowledge pushes on change.
+// Watcher monitors a local directory and runs debounced bidirectional syncs with periodic remote polling.
 type Watcher struct {
 	syncer       *Syncer
 	pollInterval time.Duration
 	debounce     time.Duration
+	remotePoll   time.Duration
 }
 
 // NewWatcher configures a portable polling watcher safe for Docker bind mounts.
-func NewWatcher(syncer *Syncer, pollInterval, debounce time.Duration) *Watcher {
+func NewWatcher(syncer *Syncer, pollInterval, debounce, remotePoll time.Duration) *Watcher {
 	if pollInterval <= 0 {
 		pollInterval = 2 * time.Second
 	}
 	if debounce <= 0 {
 		debounce = 3 * time.Second
 	}
+	if remotePoll <= 0 {
+		remotePoll = 15 * time.Second
+	}
 	return &Watcher{
 		syncer:       syncer,
 		pollInterval: pollInterval,
 		debounce:     debounce,
+		remotePoll:   remotePoll,
 	}
 }
 
-// Run performs an initial push and continuously syncs detected changes until ctx is canceled.
+// Run performs an initial bidirectional sync and continuously merges local and remote changes until canceled.
 func (w *Watcher) Run(ctx context.Context, localDir string) error {
-	slog.Info("Starting watch daemon", "dir", localDir, "pollInterval", w.pollInterval.String(), "debounce", w.debounce.String())
+	slog.Info("Starting bidirectional watch daemon",
+		"dir", localDir,
+		"pollInterval", w.pollInterval.String(),
+		"debounce", w.debounce.String(),
+		"remotePoll", w.remotePoll.String(),
+	)
 
-	// Initial startup synchronization
-	stats, err := w.syncer.Push(ctx, localDir)
+	stats, err := w.syncer.Sync(ctx, localDir)
 	if err != nil {
-		slog.Error("Initial watch push failed", "dir", localDir, "error", err)
+		slog.Error("Initial watch sync failed", "dir", localDir, "error", err)
 	} else {
-		slog.Info("Initial watch sync complete", "uploaded", stats.Uploaded, "deleted", stats.Deleted, "skipped", stats.Skipped)
+		slog.Info("Initial watch sync complete",
+			"uploaded", stats.Uploaded,
+			"downloaded", stats.Downloaded,
+			"deleted", stats.Deleted,
+			"localDeleted", stats.LocalDeleted,
+			"conflicts", stats.Conflicts,
+			"skipped", stats.Skipped,
+		)
 	}
 
 	baseline, err := snapshotDir(localDir)
@@ -59,6 +75,7 @@ func (w *Watcher) Run(ctx context.Context, localDir string) error {
 
 	dirty := false
 	var lastChange time.Time
+	lastRemoteSync := time.Now()
 
 	for {
 		select {
@@ -76,18 +93,37 @@ func (w *Watcher) Run(ctx context.Context, localDir string) error {
 				baseline = current
 				dirty = true
 				lastChange = time.Now()
-				slog.Debug("Change detected in watch directory, waiting for debounce", "dir", localDir)
+				slog.Debug("Local change detected, waiting for debounce", "dir", localDir)
 				continue
 			}
 
-			if dirty && time.Since(lastChange) >= w.debounce {
-				stats, err := w.syncer.Push(ctx, localDir)
+			shouldSyncLocal := dirty && time.Since(lastChange) >= w.debounce
+			shouldSyncRemote := !dirty && time.Since(lastRemoteSync) >= w.remotePoll
+
+			if shouldSyncLocal || shouldSyncRemote {
+				stats, err := w.syncer.Sync(ctx, localDir)
 				if err != nil {
-					slog.Error("Watch push failed", "dir", localDir, "error", err)
-				} else {
-					slog.Info("Watch sync complete", "uploaded", stats.Uploaded, "deleted", stats.Deleted, "skipped", stats.Skipped)
-					dirty = false
+					slog.Error("Watch sync failed", "dir", localDir, "error", err)
+					continue
 				}
+
+				if stats.Uploaded > 0 || stats.Downloaded > 0 || stats.Deleted > 0 || stats.LocalDeleted > 0 || stats.Conflicts > 0 {
+					slog.Info("Watch sync complete",
+						"uploaded", stats.Uploaded,
+						"downloaded", stats.Downloaded,
+						"deleted", stats.Deleted,
+						"localDeleted", stats.LocalDeleted,
+						"conflicts", stats.Conflicts,
+						"skipped", stats.Skipped,
+					)
+				}
+
+				// Refresh baseline after sync so pulled changes do not trigger a follow-up cycle.
+				if updated, snapErr := snapshotDir(localDir); snapErr == nil {
+					baseline = updated
+				}
+				dirty = false
+				lastRemoteSync = time.Now()
 			}
 		}
 	}
@@ -96,7 +132,7 @@ func (w *Watcher) Run(ctx context.Context, localDir string) error {
 // snapshotDir builds a map of relative paths to size and modification timestamp.
 func snapshotDir(localDir string) (map[string]fileMeta, error) {
 	snap := make(map[string]fileMeta)
-	err := filepath.Walk(localDir, func(path string, info os.FileInfo, walkErr error) error {
+	err := filepath.Walk(localDir, func(filePath string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -109,7 +145,7 @@ func snapshotDir(localDir string) (map[string]fileMeta, error) {
 		if strings.HasSuffix(info.Name(), ".zkv") || strings.HasSuffix(info.Name(), ".truesync.tmp") {
 			return nil
 		}
-		rel, err := filepath.Rel(localDir, path)
+		rel, err := filepath.Rel(localDir, filePath)
 		if err != nil {
 			return err
 		}

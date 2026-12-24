@@ -15,6 +15,7 @@ import (
 
 // init binds cloud sync handlers to their registered Cobra commands.
 func init() {
+	syncCmd.Run = runSync
 	pushCmd.Run = runPush
 	pullCmd.Run = runPull
 	lsCmd.Run = runList
@@ -31,6 +32,51 @@ func loadVaultKey(cfg *config.Config) ([]byte, error) {
 		return nil, fmt.Errorf("invalid recovery code: %w", err)
 	}
 	return masterKey.DeriveVaultKey(cfg.PersonalPepper), nil
+}
+
+// runSync executes a 3-way bidirectional merge between the local folder and remote vault.
+func runSync(cmd *cobra.Command, args []string) {
+	cfg := config.LoadConfig()
+	targetDir := cfg.VaultSyncPath
+	if len(args) > 0 {
+		targetDir = args[0]
+	}
+
+	vaultKey, err := loadVaultKey(cfg)
+	if err != nil {
+		slog.Error("Key loading failed", "error", err)
+		os.Exit(1)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	provider, err := truesync.NewProvider(ctx, cfg)
+	if err != nil {
+		slog.Error("Failed to initialize storage provider", "provider", cfg.StorageProvider, "error", err)
+		os.Exit(1)
+	}
+
+	pool := engine.NewPool(cfg.MaxWorkers)
+	pool.Start(ctx)
+	defer pool.Close()
+
+	syncer := truesync.NewSyncer(cfg, provider, vaultKey, pool)
+	stats, err := syncer.Sync(ctx, targetDir)
+	if err != nil {
+		slog.Error("Sync failed", "dir", targetDir, "error", err)
+		os.Exit(1)
+	}
+
+	slog.Info("Sync complete",
+		"provider", cfg.StorageProvider,
+		"uploaded", stats.Uploaded,
+		"downloaded", stats.Downloaded,
+		"deleted", stats.Deleted,
+		"localDeleted", stats.LocalDeleted,
+		"conflicts", stats.Conflicts,
+		"skipped", stats.Skipped,
+	)
 }
 
 // runPush encrypts changed files, removes deleted files from remote storage, and updates manifest.zkv.
@@ -128,7 +174,6 @@ func runList(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	// Decrypt the zero-knowledge manifest when VAULT_RECOVERY_CODE is available and --raw is not set.
 	if !lsRaw && os.Getenv("VAULT_RECOVERY_CODE") != "" {
 		vaultKey, err := loadVaultKey(cfg)
 		if err != nil {
@@ -159,7 +204,6 @@ func runList(cmd *cobra.Command, args []string) {
 		}
 	}
 
-	// Raw zero-knowledge view: only opaque object keys and ciphertext sizes visible to the server.
 	items, err := truesync.ListRemote(ctx, provider)
 	if err != nil {
 		slog.Error("Failed to list remote objects", "error", err)

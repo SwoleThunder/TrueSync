@@ -42,6 +42,7 @@ func init() {
 	rootCmd.AddCommand(initCmd)
 	rootCmd.AddCommand(lockCmd)
 	rootCmd.AddCommand(unlockCmd)
+	rootCmd.AddCommand(syncCmd)
 	rootCmd.AddCommand(pushCmd)
 	rootCmd.AddCommand(pullCmd)
 	rootCmd.AddCommand(watchCmd)
@@ -86,6 +87,13 @@ var unlockCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 }
 
+// syncCmd performs a bidirectional 3-way merge with conflict preservation.
+var syncCmd = &cobra.Command{
+	Use:   "sync [dir]",
+	Short: "Bidirectionally sync local and remote vault files with conflict preservation",
+	Args:  cobra.MaximumNArgs(1),
+}
+
 // pushCmd encrypts and uploads changed files and deletions to cloud/remote storage.
 var pushCmd = &cobra.Command{
 	Use:   "push [dir]",
@@ -100,10 +108,10 @@ var pullCmd = &cobra.Command{
 	Args:  cobra.MaximumNArgs(1),
 }
 
-// watchCmd continuously monitors a directory and auto-pushes encrypted changes.
+// watchCmd continuously monitors a directory and bidirectionally syncs changes.
 var watchCmd = &cobra.Command{
 	Use:   "watch [dir]",
-	Short: "Continuously watch a folder and auto-sync encrypted changes",
+	Short: "Continuously watch a folder and bidirectionally sync encrypted changes",
 	Args:  cobra.MaximumNArgs(1),
 }
 

@@ -19,7 +19,7 @@ func init() {
 	watchCmd.Run = runWatch
 }
 
-// runWatch launches a continuous debounced watcher that handles SIGINT/SIGTERM cleanly.
+// runWatch launches a continuous debounced bidirectional watcher that handles SIGINT/SIGTERM cleanly.
 func runWatch(cmd *cobra.Command, args []string) {
 	cfg := config.LoadConfig()
 	targetDir := cfg.VaultSyncPath
@@ -51,6 +51,7 @@ func runWatch(cmd *cobra.Command, args []string) {
 		syncer,
 		time.Duration(cfg.SyncPollIntervalSec)*time.Second,
 		time.Duration(cfg.SyncDebounceSec)*time.Second,
+		time.Duration(cfg.SyncRemotePollSec)*time.Second,
 	)
 
 	if err := watcher.Run(ctx, targetDir); err != nil {

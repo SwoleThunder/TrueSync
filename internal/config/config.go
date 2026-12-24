@@ -29,6 +29,7 @@ type Config struct {
 	VaultManifestKey    string
 	SyncPollIntervalSec int
 	SyncDebounceSec     int
+	SyncRemotePollSec   int
 	BenchmarkSizeMB     int
 	StorageProvider     string
 	S3Endpoint          string
@@ -60,6 +61,7 @@ func LoadConfig() *Config {
 		VaultManifestKey:    getEnv("VAULT_MANIFEST_KEY", "manifest.zkv"),
 		SyncPollIntervalSec: getEnvInt("SYNC_POLL_INTERVAL_SEC", 2),
 		SyncDebounceSec:     getEnvInt("SYNC_DEBOUNCE_SEC", 3),
+		SyncRemotePollSec:   getEnvInt("SYNC_REMOTE_POLL_SEC", 15),
 		BenchmarkSizeMB:     getEnvInt("BENCHMARK_SIZE_MB", 64),
 		StorageProvider:     getEnv("STORAGE_PROVIDER", "local"),
 		S3Endpoint:          getEnv("S3_ENDPOINT", ""),

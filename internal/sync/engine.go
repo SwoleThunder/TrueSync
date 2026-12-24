@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -20,12 +21,14 @@ import (
 	"github.com/zkvault/vault/internal/providers/s3"
 )
 
-// SyncStats summarizes the files affected by a push or pull run.
+// SyncStats summarizes the files affected by a push, pull, or bidirectional sync run.
 type SyncStats struct {
-	Uploaded   int
-	Downloaded int
-	Deleted    int
-	Skipped    int
+	Uploaded     int
+	Downloaded   int
+	Deleted      int
+	LocalDeleted int
+	Conflicts    int
+	Skipped      int
 }
 
 // DecryptedEntry represents one logical file entry decoded from the encrypted remote manifest.
@@ -34,6 +37,14 @@ type DecryptedEntry struct {
 	ObjectKey string
 	Size      int64
 	SyncedAt  time.Time
+}
+
+// localFile captures a scanned local file's metadata and SHA-256 digest.
+type localFile struct {
+	AbsPath string
+	Size    int64
+	ModTime int64
+	SHA256  string
 }
 
 // Syncer coordinates zero-knowledge encryption, opaque metadata, delete sync, and transfers.
@@ -82,6 +93,226 @@ func NewSyncer(cfg *config.Config, provider providers.Provider, vaultKey []byte,
 	}
 }
 
+// Sync performs a 3-way bidirectional merge between localDir, local sync-state.json, and remote manifest.zkv.
+func (s *Syncer) Sync(ctx context.Context, localDir string) (SyncStats, error) {
+	var stats SyncStats
+
+	if err := os.MkdirAll(localDir, 0700); err != nil {
+		return stats, fmt.Errorf("failed to create sync directory: %w", err)
+	}
+	if err := os.MkdirAll(s.cfg.VaultTempPath, 0700); err != nil {
+		return stats, fmt.Errorf("failed to prepare temp directory: %w", err)
+	}
+
+	base, err := LoadManifest(s.statePath)
+	if err != nil {
+		return stats, fmt.Errorf("failed to load local sync state: %w", err)
+	}
+
+	remote, hasRemote, err := s.loadRemoteManifest(ctx)
+	if err != nil {
+		return stats, fmt.Errorf("failed to load remote manifest: %w", err)
+	}
+
+	localFiles, err := scanLocalFiles(localDir)
+	if err != nil {
+		return stats, fmt.Errorf("failed to scan local directory: %w", err)
+	}
+
+	// Build sorted union of all paths across Base, Local, and Remote.
+	pathSet := make(map[string]struct{})
+	for p := range base.Files {
+		pathSet[p] = struct{}{}
+	}
+	for p := range localFiles {
+		pathSet[p] = struct{}{}
+	}
+	for p := range remote.Files {
+		pathSet[p] = struct{}{}
+	}
+
+	allPaths := make([]string, 0, len(pathSet))
+	for p := range pathSet {
+		allPaths = append(allPaths, p)
+	}
+	sort.Strings(allPaths)
+
+	merged := NewManifest()
+	cleanBase := filepath.Clean(localDir)
+	var obsoleteKeys []string
+	remoteDirty := false
+
+	for _, relSlash := range allPaths {
+		destPath, err := safeJoin(cleanBase, relSlash)
+		if err != nil {
+			return stats, err
+		}
+
+		baseEntry, inBase := base.Files[relSlash]
+		loc, inLocal := localFiles[relSlash]
+		remEntry, inRemote := remote.Files[relSlash]
+
+		// 1. Both sides absent (deleted everywhere).
+		if !inLocal && !inRemote {
+			continue
+		}
+
+		// 2. Both sides present with identical content.
+		if inLocal && inRemote && loc.SHA256 == remEntry.SHA256 {
+			merged.Files[relSlash] = remEntry
+			stats.Skipped++
+			continue
+		}
+
+		localUnchanged := (inLocal == inBase) && (!inLocal || loc.SHA256 == baseEntry.SHA256)
+		remoteUnchanged := (inRemote == inBase) && (!inRemote || remEntry.SHA256 == baseEntry.SHA256)
+
+		// 3. Only remote changed (new, modified, or deleted on another device).
+		if localUnchanged && !remoteUnchanged {
+			if inRemote {
+				if err := s.downloadAndDecrypt(ctx, remEntry.ObjectKey, destPath); err != nil {
+					return stats, fmt.Errorf("failed to pull %s: %w", relSlash, err)
+				}
+				merged.Files[relSlash] = remEntry
+				stats.Downloaded++
+				slog.Info("Synced remote file to local", "file", relSlash, "objectKey", remEntry.ObjectKey)
+			} else {
+				if err := os.Remove(destPath); err != nil && !os.IsNotExist(err) {
+					return stats, fmt.Errorf("failed to delete local file %s: %w", relSlash, err)
+				}
+				stats.LocalDeleted++
+				slog.Info("Removed locally deleted-on-remote file", "file", relSlash)
+			}
+			continue
+		}
+
+		// 4. Only local changed (new, modified, or deleted on this device).
+		if remoteUnchanged && !localUnchanged {
+			if inLocal {
+				newKey, err := GenerateObjectKey()
+				if err != nil {
+					return stats, err
+				}
+				if err := s.encryptAndUpload(ctx, loc.AbsPath, loc.Size, newKey); err != nil {
+					return stats, fmt.Errorf("failed to push %s: %w", relSlash, err)
+				}
+				if inRemote && remEntry.ObjectKey != "" {
+					obsoleteKeys = append(obsoleteKeys, remEntry.ObjectKey)
+				}
+				merged.Files[relSlash] = FileEntry{
+					ObjectKey: newKey,
+					SHA256:    loc.SHA256,
+					Size:      loc.Size,
+					ModTime:   loc.ModTime,
+					SyncedAt:  time.Now().UTC(),
+				}
+				remoteDirty = true
+				stats.Uploaded++
+				slog.Info("Synced local file to remote", "file", relSlash, "objectKey", newKey)
+			} else {
+				if inRemote && remEntry.ObjectKey != "" {
+					obsoleteKeys = append(obsoleteKeys, remEntry.ObjectKey)
+				}
+				remoteDirty = true
+				stats.Deleted++
+				slog.Info("Propagated local deletion to remote", "file", relSlash)
+			}
+			continue
+		}
+
+		// 5. Concurrent change on both sides (conflict resolution without data loss).
+		if inLocal && !inRemote {
+			// Edit wins over concurrent remote delete.
+			newKey, err := GenerateObjectKey()
+			if err != nil {
+				return stats, err
+			}
+			if err := s.encryptAndUpload(ctx, loc.AbsPath, loc.Size, newKey); err != nil {
+				return stats, fmt.Errorf("failed to push conflict-kept file %s: %w", relSlash, err)
+			}
+			merged.Files[relSlash] = FileEntry{
+				ObjectKey: newKey,
+				SHA256:    loc.SHA256,
+				Size:      loc.Size,
+				ModTime:   loc.ModTime,
+				SyncedAt:  time.Now().UTC(),
+			}
+			remoteDirty = true
+			stats.Uploaded++
+			slog.Warn("Resolved edit-vs-delete conflict by preserving local edit", "file", relSlash)
+			continue
+		}
+
+		if !inLocal && inRemote {
+			// Edit wins over concurrent local delete.
+			if err := s.downloadAndDecrypt(ctx, remEntry.ObjectKey, destPath); err != nil {
+				return stats, fmt.Errorf("failed to restore conflict-kept remote file %s: %w", relSlash, err)
+			}
+			merged.Files[relSlash] = remEntry
+			stats.Downloaded++
+			slog.Warn("Resolved delete-vs-edit conflict by restoring remote edit", "file", relSlash)
+			continue
+		}
+
+		// Both sides modified or created the same path with different content.
+		conflictRel := uniqueConflictPath(relSlash, time.Now().UTC(), localFiles, remote.Files, merged.Files)
+		conflictAbs, err := safeJoin(cleanBase, conflictRel)
+		if err != nil {
+			return stats, err
+		}
+
+		// Preserve local copy under conflict filename, pull remote into original path, and upload conflict copy.
+		if err := os.Rename(destPath, conflictAbs); err != nil {
+			return stats, fmt.Errorf("failed to preserve local conflict copy %s: %w", conflictRel, err)
+		}
+		if err := s.downloadAndDecrypt(ctx, remEntry.ObjectKey, destPath); err != nil {
+			_ = os.Rename(conflictAbs, destPath)
+			return stats, fmt.Errorf("failed to pull remote version during conflict on %s: %w", relSlash, err)
+		}
+
+		conflictKey, err := GenerateObjectKey()
+		if err != nil {
+			return stats, err
+		}
+		if err := s.encryptAndUpload(ctx, conflictAbs, loc.Size, conflictKey); err != nil {
+			return stats, fmt.Errorf("failed to upload conflict copy %s: %w", conflictRel, err)
+		}
+
+		merged.Files[relSlash] = remEntry
+		merged.Files[conflictRel] = FileEntry{
+			ObjectKey: conflictKey,
+			SHA256:    loc.SHA256,
+			Size:      loc.Size,
+			ModTime:   loc.ModTime,
+			SyncedAt:  time.Now().UTC(),
+		}
+		remoteDirty = true
+		stats.Conflicts++
+		stats.Downloaded++
+		stats.Uploaded++
+		slog.Warn("Conflict resolved without data loss", "file", relSlash, "conflictCopy", conflictRel)
+	}
+
+	// Commit encrypted manifest before deleting superseded blobs for crash safety.
+	if remoteDirty || (!hasRemote && len(merged.Files) > 0) {
+		merged.UpdatedAt = time.Now().UTC()
+		if err := s.saveRemoteManifest(ctx, merged); err != nil {
+			return stats, fmt.Errorf("failed to upload encrypted manifest: %w", err)
+		}
+		for _, oldKey := range obsoleteKeys {
+			if err := s.provider.Delete(ctx, oldKey); err != nil {
+				slog.Warn("Failed to remove obsolete remote object", "objectKey", oldKey, "error", err)
+			}
+		}
+	}
+
+	if err := SaveManifest(s.statePath, merged); err != nil {
+		return stats, fmt.Errorf("failed to save local sync state: %w", err)
+	}
+
+	return stats, nil
+}
+
 // Push encrypts new/modified files under opaque keys, propagates local deletions, and updates manifest.zkv.
 func (s *Syncer) Push(ctx context.Context, localDir string) (SyncStats, error) {
 	var stats SyncStats
@@ -93,7 +324,6 @@ func (s *Syncer) Push(ctx context.Context, localDir string) (SyncStats, error) {
 		return stats, fmt.Errorf("failed to prepare temp directory: %w", err)
 	}
 
-	// Load authoritative encrypted manifest from remote storage when present.
 	manifest, hasRemote, err := s.loadRemoteManifest(ctx)
 	if err != nil {
 		return stats, fmt.Errorf("failed to load remote manifest: %w", err)
@@ -102,7 +332,7 @@ func (s *Syncer) Push(ctx context.Context, localDir string) (SyncStats, error) {
 	seen := make(map[string]bool)
 	var obsoleteKeys []string
 
-	err = filepath.Walk(localDir, func(path string, info os.FileInfo, walkErr error) error {
+	err = filepath.Walk(localDir, func(filePath string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -112,19 +342,18 @@ func (s *Syncer) Push(ctx context.Context, localDir string) (SyncStats, error) {
 			}
 			return nil
 		}
-		// Skip already-encrypted artifacts and temporary staging files.
 		if strings.HasSuffix(info.Name(), ".zkv") || strings.HasSuffix(info.Name(), ".truesync.tmp") {
 			return nil
 		}
 
-		rel, err := filepath.Rel(localDir, path)
+		rel, err := filepath.Rel(localDir, filePath)
 		if err != nil {
 			return err
 		}
 		relSlash := filepath.ToSlash(rel)
 		seen[relSlash] = true
 
-		hash, err := HashFile(path)
+		hash, err := HashFile(filePath)
 		if err != nil {
 			return err
 		}
@@ -136,12 +365,11 @@ func (s *Syncer) Push(ctx context.Context, localDir string) (SyncStats, error) {
 			return nil
 		}
 
-		// Upload new content under a fresh opaque key for atomic replacement.
 		newObjectKey, err := GenerateObjectKey()
 		if err != nil {
 			return err
 		}
-		if err := s.encryptAndUpload(ctx, path, info.Size(), newObjectKey); err != nil {
+		if err := s.encryptAndUpload(ctx, filePath, info.Size(), newObjectKey); err != nil {
 			return fmt.Errorf("failed to push %s: %w", relSlash, err)
 		}
 		if exists && existing.ObjectKey != "" {
@@ -163,7 +391,6 @@ func (s *Syncer) Push(ctx context.Context, localDir string) (SyncStats, error) {
 		return stats, err
 	}
 
-	// Queue remote blobs for files deleted locally since the last sync.
 	for relSlash, entry := range manifest.Files {
 		if !seen[relSlash] {
 			if entry.ObjectKey != "" {
@@ -175,7 +402,6 @@ func (s *Syncer) Push(ctx context.Context, localDir string) (SyncStats, error) {
 		}
 	}
 
-	// Upload encrypted manifest before deleting superseded blobs for crash safety.
 	if stats.Uploaded > 0 || stats.Deleted > 0 || (!hasRemote && len(manifest.Files) > 0) {
 		manifest.UpdatedAt = time.Now().UTC()
 		if err := s.saveRemoteManifest(ctx, manifest); err != nil {
@@ -207,7 +433,6 @@ func (s *Syncer) Pull(ctx context.Context, localDir string) (SyncStats, error) {
 		return stats, fmt.Errorf("failed to load remote manifest: %w", err)
 	}
 
-	// Backward-compatible fallback when pulling from a pre-manifest bucket.
 	if !hasRemote {
 		return s.pullLegacy(ctx, localDir)
 	}
@@ -221,14 +446,11 @@ func (s *Syncer) Pull(ctx context.Context, localDir string) (SyncStats, error) {
 
 	for _, relSlash := range paths {
 		entry := manifest.Files[relSlash]
-		destPath := filepath.Clean(filepath.Join(cleanBase, filepath.FromSlash(relSlash)))
-
-		// Block directory traversal attempts from untrusted manifest entries.
-		if destPath != cleanBase && !strings.HasPrefix(destPath, cleanBase+string(os.PathSeparator)) {
-			return stats, fmt.Errorf("unsafe manifest path: %s", relSlash)
+		destPath, err := safeJoin(cleanBase, relSlash)
+		if err != nil {
+			return stats, err
 		}
 
-		// Skip download if local file already matches the manifest SHA-256.
 		if localHash, err := HashFile(destPath); err == nil && localHash == entry.SHA256 {
 			slog.Info("Skipping up-to-date local file", "file", relSlash)
 			stats.Skipped++
@@ -272,6 +494,73 @@ func (s *Syncer) ListDecrypted(ctx context.Context) ([]DecryptedEntry, bool, err
 		return entries[i].Path < entries[j].Path
 	})
 	return entries, true, nil
+}
+
+// scanLocalFiles walks localDir and hashes all eligible plaintext files.
+func scanLocalFiles(localDir string) (map[string]localFile, error) {
+	files := make(map[string]localFile)
+	err := filepath.Walk(localDir, func(filePath string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() {
+			if info.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(info.Name(), ".zkv") || strings.HasSuffix(info.Name(), ".truesync.tmp") {
+			return nil
+		}
+
+		rel, err := filepath.Rel(localDir, filePath)
+		if err != nil {
+			return err
+		}
+		hash, err := HashFile(filePath)
+		if err != nil {
+			return err
+		}
+
+		files[filepath.ToSlash(rel)] = localFile{
+			AbsPath: filePath,
+			Size:    info.Size(),
+			ModTime: info.ModTime().Unix(),
+			SHA256:  hash,
+		}
+		return nil
+	})
+	return files, err
+}
+
+// safeJoin resolves a slash-separated relative path under cleanBase and blocks traversal.
+func safeJoin(cleanBase, relSlash string) (string, error) {
+	destPath := filepath.Clean(filepath.Join(cleanBase, filepath.FromSlash(relSlash)))
+	if destPath != cleanBase && !strings.HasPrefix(destPath, cleanBase+string(os.PathSeparator)) {
+		return "", fmt.Errorf("unsafe manifest path: %s", relSlash)
+	}
+	return destPath, nil
+}
+
+// uniqueConflictPath builds a non-colliding .conflict-<timestamp> path preserving the file extension.
+func uniqueConflictPath(relSlash string, now time.Time, localFiles map[string]localFile, remoteFiles, mergedFiles map[string]FileEntry) string {
+	ext := path.Ext(relSlash)
+	base := strings.TrimSuffix(relSlash, ext)
+	if base == "" || strings.HasSuffix(base, "/") {
+		base = relSlash
+		ext = ""
+	}
+	stamp := now.UTC().Format("20060102-150405")
+	candidate := fmt.Sprintf("%s.conflict-%s%s", base, stamp, ext)
+	for i := 1; ; i++ {
+		_, inLoc := localFiles[candidate]
+		_, inRem := remoteFiles[candidate]
+		_, inMerged := mergedFiles[candidate]
+		if !inLoc && !inRem && !inMerged {
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s.conflict-%s-%d%s", base, stamp, i, ext)
+	}
 }
 
 // loadRemoteManifest fetches and decrypts manifest.zkv if present in the storage backend.
@@ -341,9 +630,9 @@ func (s *Syncer) pullLegacy(ctx context.Context, localDir string) (SyncStats, er
 		}
 
 		relSlash := strings.TrimSuffix(filepath.ToSlash(key), ".zkv")
-		destPath := filepath.Clean(filepath.Join(cleanBase, filepath.FromSlash(relSlash)))
-		if destPath != cleanBase && !strings.HasPrefix(destPath, cleanBase+string(os.PathSeparator)) {
-			return stats, fmt.Errorf("unsafe remote key path: %s", key)
+		destPath, err := safeJoin(cleanBase, relSlash)
+		if err != nil {
+			return stats, err
 		}
 
 		if err := s.downloadAndDecrypt(ctx, key, destPath); err != nil {
