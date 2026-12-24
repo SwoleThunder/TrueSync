@@ -422,6 +422,49 @@ func MergeManifests(base, local, remote *Manifest) *Manifest {
 		}
 	}
 
+	// 6. Merge Paired Devices (3-way by Device ID, keeping the freshest LastSeen timestamp).
+	devKeys := make(map[string]struct{})
+	for id := range base.Devices {
+		devKeys[id] = struct{}{}
+	}
+	for id := range local.Devices {
+		devKeys[id] = struct{}{}
+	}
+	for id := range remote.Devices {
+		devKeys[id] = struct{}{}
+	}
+	for id := range devKeys {
+		b, inB := base.Devices[id]
+		l, inL := local.Devices[id]
+		r, inR := remote.Devices[id]
+
+		localSame := (inL == inB) && (!inL || l == b)
+		remoteSame := (inR == inB) && (!inR || r == b)
+
+		switch {
+		case !inL && !inR:
+			continue
+		case localSame:
+			if inR {
+				out.Devices[id] = r
+			}
+		case remoteSame:
+			if inL {
+				out.Devices[id] = l
+			}
+		case inL && !inR:
+			out.Devices[id] = l
+		case !inL && inR:
+			out.Devices[id] = r
+		default:
+			if l.LastSeen.After(r.LastSeen) {
+				out.Devices[id] = l
+			} else {
+				out.Devices[id] = r
+			}
+		}
+	}
+
 	return out
 }
 

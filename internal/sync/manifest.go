@@ -44,7 +44,18 @@ type TrashEntry struct {
 	DeletedAt    time.Time `json:"deleted_at"`
 }
 
-// Manifest stores the full zero-knowledge index of files, folders, favorites, versions, and trash.
+// DeviceEntry records a paired desktop, mobile, or headless node inside the encrypted manifest.
+type DeviceEntry struct {
+	ID       string    `json:"id"`
+	Name     string    `json:"name"`
+	Platform string    `json:"platform"`
+	Arch     string    `json:"arch"`
+	Mode     string    `json:"mode"` // e.g. "server", "desktop", "cli", "mobile"
+	AddedAt  time.Time `json:"added_at"`
+	LastSeen time.Time `json:"last_seen"`
+}
+
+// Manifest stores the full zero-knowledge index of files, folders, favorites, versions, trash, and devices.
 type Manifest struct {
 	Version   int                       `json:"version"`
 	Revision  uint64                    `json:"revision"`
@@ -55,6 +66,7 @@ type Manifest struct {
 	Favorites map[string]bool           `json:"favorites,omitempty"`
 	Versions  map[string][]VersionEntry `json:"versions,omitempty"`
 	Trash     map[string]TrashEntry     `json:"trash,omitempty"`
+	Devices   map[string]DeviceEntry    `json:"devices,omitempty"`
 
 	baseSnap *Manifest // Deep clone captured when loaded from remote for optimistic 3-way merge
 }
@@ -69,6 +81,7 @@ func NewManifest() *Manifest {
 		Favorites: make(map[string]bool),
 		Versions:  make(map[string][]VersionEntry),
 		Trash:     make(map[string]TrashEntry),
+		Devices:   make(map[string]DeviceEntry),
 	}
 }
 
@@ -87,6 +100,9 @@ func initManifestMaps(m *Manifest) {
 	}
 	if m.Trash == nil {
 		m.Trash = make(map[string]TrashEntry)
+	}
+	if m.Devices == nil {
+		m.Devices = make(map[string]DeviceEntry)
 	}
 }
 
@@ -188,6 +204,7 @@ func (m *Manifest) Clone() *Manifest {
 		Favorites: make(map[string]bool, len(m.Favorites)),
 		Versions:  make(map[string][]VersionEntry, len(m.Versions)),
 		Trash:     make(map[string]TrashEntry, len(m.Trash)),
+		Devices:   make(map[string]DeviceEntry, len(m.Devices)),
 	}
 	for k, v := range m.Files {
 		c.Files[k] = v
@@ -205,6 +222,9 @@ func (m *Manifest) Clone() *Manifest {
 	}
 	for k, v := range m.Trash {
 		c.Trash[k] = v
+	}
+	for k, v := range m.Devices {
+		c.Devices[k] = v
 	}
 	return c
 }
