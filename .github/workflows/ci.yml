@@ -11,17 +11,21 @@ jobs:
     name: Go Vet & Race Tests
     runs-on: ubuntu-latest
     steps:
+      # Check out repository using Node 24 native action
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
+      # Install Go version specified in go.mod using Node 24 native action
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
+      # Run static analysis checks
       - name: Run go vet
         run: go vet ./...
 
+      # Run unit, sync, and golden v1 compatibility tests with race detector
       - name: Run unit, sync, and golden v1 tests with race detector
         run: go test -race -v ./...
 
@@ -29,8 +33,10 @@ jobs:
     name: Verify Container Build
     runs-on: ubuntu-latest
     steps:
+      # Check out repository using Node 24 native action
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
+      # Build non-root production container image
       - name: Build production Dockerfile
         run: docker build --build-arg APP_NAME=vault -t truesync:ci .
