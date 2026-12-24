@@ -13,15 +13,15 @@ var uiMaintenanceJS []byte
 
 // registerMaintenanceRoutes attaches Trash, Version History, Doctor, and GC endpoints.
 func (s *Server) registerMaintenanceRoutes(mux *http.ServeMux) {
-	mux.Handle("/api/trash", s.authMiddleware(http.HandlerFunc(s.handleTrashList)))
-	mux.Handle("/api/trash/restore", s.authMiddleware(http.HandlerFunc(s.handleTrashRestore)))
-	mux.Handle("/api/trash/item", s.authMiddleware(http.HandlerFunc(s.handleTrashPurge)))
-	mux.Handle("/api/trash/empty", s.authMiddleware(http.HandlerFunc(s.handleTrashEmpty)))
-	mux.Handle("/api/versions", s.authMiddleware(http.HandlerFunc(s.handleVersionsList)))
-	mux.Handle("/api/versions/restore", s.authMiddleware(http.HandlerFunc(s.handleVersionRestore)))
-	mux.Handle("/api/status", s.authMiddleware(http.HandlerFunc(s.handleStatus)))
-	mux.Handle("/api/doctor", s.authMiddleware(http.HandlerFunc(s.handleDoctor)))
-	mux.Handle("/api/gc", s.authMiddleware(http.HandlerFunc(s.handleGC)))
+	mux.Handle("/api/trash", s.authMiddleware(s.requireUnlocked(http.HandlerFunc(s.handleTrashList))))
+	mux.Handle("/api/trash/restore", s.authMiddleware(s.requireUnlocked(http.HandlerFunc(s.handleTrashRestore))))
+	mux.Handle("/api/trash/item", s.authMiddleware(s.requireUnlocked(http.HandlerFunc(s.handleTrashPurge))))
+	mux.Handle("/api/trash/empty", s.authMiddleware(s.requireUnlocked(http.HandlerFunc(s.handleTrashEmpty))))
+	mux.Handle("/api/versions", s.authMiddleware(s.requireUnlocked(http.HandlerFunc(s.handleVersionsList))))
+	mux.Handle("/api/versions/restore", s.authMiddleware(s.requireUnlocked(http.HandlerFunc(s.handleVersionRestore))))
+	mux.Handle("/api/status", s.authMiddleware(s.requireUnlocked(http.HandlerFunc(s.handleStatus))))
+	mux.Handle("/api/doctor", s.authMiddleware(s.requireUnlocked(http.HandlerFunc(s.handleDoctor))))
+	mux.Handle("/api/gc", s.authMiddleware(s.requireUnlocked(http.HandlerFunc(s.handleGC))))
 	mux.Handle("/assets/maintenance.js", s.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		_, _ = w.Write(uiMaintenanceJS)

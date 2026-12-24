@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+type providerLocker interface {
+	AcquireLock(ctx context.Context, name string, ttl time.Duration) (func() error, error)
+}
+
 const maxManifestCommitRetries = 8
 
 func generateCommitID() string {
@@ -70,6 +74,13 @@ func (s *Syncer) loadRemoteManifest(ctx context.Context) (*Manifest, bool, error
 
 // saveRemoteManifest performs an optimistic reload -> 3-way merge -> write -> read-back verify loop.
 func (s *Syncer) saveRemoteManifest(ctx context.Context, local *Manifest) error {
+	if locker, ok := s.provider.(providerLocker); ok {
+		release, err := locker.AcquireLock(ctx, "manifest", 30*time.Second)
+		if err != nil {
+			return fmt.Errorf("failed acquiring manifest lock: %w", err)
+		}
+		defer release()
+	}
 	base := local.baseSnap
 	if base == nil {
 		base = NewManifest()

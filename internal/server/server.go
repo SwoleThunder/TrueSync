@@ -15,11 +15,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/webdav"
 	"github.com/zkvault/vault/internal/benchmark"
 	"github.com/zkvault/vault/internal/config"
+	"github.com/zkvault/vault/internal/engine"
+	"github.com/zkvault/vault/internal/providers"
 	truesync "github.com/zkvault/vault/internal/sync"
 )
 
@@ -28,48 +31,51 @@ var uiIndexHTML []byte
 
 // Server exposes the zero-knowledge Browser Vault UI, JSON API, and WebDAV drive.
 type Server struct {
-	cfg     *config.Config
-	syncer  *truesync.Syncer
-	mu      sync.Mutex
-	dav     *webdav.Handler
-	handler http.Handler
+	cfg          *config.Config
+	provider     providers.Provider
+	pool         *engine.Pool
+	sessionMu    sync.RWMutex
+	vaultKey     []byte
+	lastActivity atomic.Int64
+	syncer       *truesync.Syncer
+	mu           sync.Mutex
+	dav          *webdav.Handler
+	handler      http.Handler
 }
 
-// New constructs a Server wired with WebDAV and Browser Vault UI routes.
+// New constructs an already-unlocked Server wired to an existing Syncer.
 func New(cfg *config.Config, syncer *truesync.Syncer) *Server {
-	s := &Server{
-		cfg:    cfg,
-		syncer: syncer,
-	}
+	s := newBaseServer(cfg)
+	s.syncer = syncer
+	s.dav = s.buildWebDAV(syncer)
+	s.lastActivity.Store(time.Now().Unix())
+	return s
+}
 
-	vaultFS := NewVaultFS(syncer, &s.mu)
-	s.dav = &webdav.Handler{
-		Prefix:     "/dav",
-		FileSystem: vaultFS,
-		LockSystem: webdav.NewMemLS(),
-		Logger: func(r *http.Request, err error) {
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				slog.Warn("WebDAV request error", "method", r.Method, "path", r.URL.Path, "error", err)
-			}
-		},
-	}
-
+func newBaseServer(cfg *config.Config) *Server {
+	s := &Server{cfg: cfg}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealth)
-	mux.Handle("/dav", s.authMiddleware(http.HandlerFunc(s.handleDAV)))
-	mux.Handle("/dav/", s.authMiddleware(http.HandlerFunc(s.handleDAV)))
+	s.registerSessionRoutes(mux)
+
+	vaultRoute := func(h http.HandlerFunc) http.Handler {
+		return s.authMiddleware(s.requireUnlocked(h))
+	}
+
+	mux.Handle("/dav", vaultRoute(s.handleDAV))
+	mux.Handle("/dav/", vaultRoute(s.handleDAV))
 	mux.Handle("/api/info", s.authMiddleware(http.HandlerFunc(s.handleInfo)))
-	mux.Handle("/api/files", s.authMiddleware(http.HandlerFunc(s.handleFiles)))
-	mux.Handle("/api/mkdir", s.authMiddleware(http.HandlerFunc(s.handleMkdir)))
-	mux.Handle("/api/download", s.authMiddleware(http.HandlerFunc(s.handleDownload)))
-	mux.Handle("/api/upload", s.authMiddleware(http.HandlerFunc(s.handleUpload)))
-	mux.Handle("/api/rename", s.authMiddleware(http.HandlerFunc(s.handleRename)))
-	mux.Handle("/api/copy", s.authMiddleware(http.HandlerFunc(s.handleCopy)))
-	mux.Handle("/api/favorite", s.authMiddleware(http.HandlerFunc(s.handleFavorite)))
-	mux.Handle("/api/inspect", s.authMiddleware(http.HandlerFunc(s.handleInspect)))
+	mux.Handle("/api/files", vaultRoute(s.handleFiles))
+	mux.Handle("/api/mkdir", vaultRoute(s.handleMkdir))
+	mux.Handle("/api/download", vaultRoute(s.handleDownload))
+	mux.Handle("/api/upload", vaultRoute(s.handleUpload))
+	mux.Handle("/api/rename", vaultRoute(s.handleRename))
+	mux.Handle("/api/copy", vaultRoute(s.handleCopy))
+	mux.Handle("/api/favorite", vaultRoute(s.handleFavorite))
+	mux.Handle("/api/inspect", vaultRoute(s.handleInspect))
 	mux.Handle("/api/benchmark", s.authMiddleware(http.HandlerFunc(s.handleBenchmark)))
 	s.registerMaintenanceRoutes(mux)
-	mux.Handle("/api/file", s.authMiddleware(http.HandlerFunc(s.handleDelete)))
+	mux.Handle("/api/file", vaultRoute(s.handleDelete))
 	mux.Handle("/", s.authMiddleware(http.HandlerFunc(s.handleUI)))
 
 	s.handler = mux
@@ -98,6 +104,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
+	s.startIdleLockLoop(ctx)
 	errCh := make(chan error, 1)
 	go func() {
 		slog.Info("Zero-Knowledge Vault server listening",
@@ -154,7 +161,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDAV(w http.ResponseWriter, r *http.Request) {
-	s.dav.ServeHTTP(w, r)
+	s.sessionMu.RLock()
+	dav := s.dav
+	s.sessionMu.RUnlock()
+	if dav == nil {
+		http.Error(w, "Vault is locked", http.StatusLocked)
+		return
+	}
+	dav.ServeHTTP(w, r)
 }
 
 func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {

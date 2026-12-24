@@ -14,22 +14,15 @@ import (
 	truesync "github.com/zkvault/vault/internal/sync"
 )
 
-// init binds the WebDAV & Browser UI server handler to serveCmd.
 func init() {
 	serveCmd.Run = runServe
 }
 
-// runServe starts the in-memory zero-knowledge WebDAV and Browser Vault UI server.
+// runServe starts vault serve unlocked if a key/passphrase is provided, or locked-by-default for interactive UI unlock.
 func runServe(cmd *cobra.Command, args []string) {
 	cfg := config.LoadConfig()
 	if serveAddr != "" {
 		cfg.ServeAddr = serveAddr
-	}
-
-	vaultKey, err := loadVaultKey(cfg)
-	if err != nil {
-		slog.Error("Key loading failed", "error", err)
-		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -45,8 +38,17 @@ func runServe(cmd *cobra.Command, args []string) {
 	pool.Start(ctx)
 	defer pool.Close()
 
-	syncer := truesync.NewSyncer(cfg, provider, vaultKey, pool)
-	srv := server.New(cfg, syncer)
+	var initialKey []byte
+	if key, err := loadVaultKey(cfg); err == nil {
+		initialKey = key
+		slog.Info("Vault server starting unlocked from configured key/env")
+	} else {
+		slog.Info("Vault server starting in LOCKED mode (unlock via Browser UI)", "keyfile", cfg.VaultKeyfilePath)
+	}
+
+	srv := server.NewSessionServer(cfg, provider, pool, initialKey)
+	clear(initialKey)
+
 	if err := srv.ListenAndServe(ctx); err != nil {
 		slog.Error("Vault server stopped with error", "error", err)
 		os.Exit(1)

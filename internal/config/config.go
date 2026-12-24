@@ -27,6 +27,7 @@ type Config struct {
 	VaultTempPath       string
 	VaultSyncPath       string
 	VaultManifestKey    string
+	VaultKeyfilePath    string
 	MaxFileVersions     int
 	SyncPollIntervalSec int
 	SyncDebounceSec     int
@@ -37,6 +38,7 @@ type Config struct {
 	ServePassword       string
 	ServeMaxUploadMB    int
 	ServeMaxDownloadMB  int
+	ServeIdleLockMinutes int
 	StorageProvider     string
 	S3Endpoint          string
 	S3Bucket            string
@@ -65,6 +67,7 @@ func LoadConfig() *Config {
 		VaultTempPath:       getEnv("VAULT_TEMP_PATH", "./storage/temp"),
 		VaultSyncPath:       getEnv("VAULT_SYNC_PATH", "./sync"),
 		VaultManifestKey:    getEnv("VAULT_MANIFEST_KEY", "manifest.zkv"),
+		VaultKeyfilePath:    getEnv("VAULT_KEYFILE_PATH", "./storage/vault/vault.key"),
 		MaxFileVersions:     getEnvInt("MAX_FILE_VERSIONS", 5),
 		SyncPollIntervalSec: getEnvInt("SYNC_POLL_INTERVAL_SEC", 2),
 		SyncDebounceSec:     getEnvInt("SYNC_DEBOUNCE_SEC", 3),
@@ -75,6 +78,7 @@ func LoadConfig() *Config {
 		ServePassword:       os.Getenv("SERVE_PASSWORD"),
 		ServeMaxUploadMB:    getEnvInt("SERVE_MAX_UPLOAD_MB", 0),
 		ServeMaxDownloadMB:  getEnvInt("SERVE_MAX_DOWNLOAD_MB", 0),
+		ServeIdleLockMinutes: getEnvInt("SERVE_IDLE_LOCK_MINUTES", 30),
 		StorageProvider:     getEnv("STORAGE_PROVIDER", "local"),
 		S3Endpoint:          getEnv("S3_ENDPOINT", ""),
 		S3Bucket:            getEnv("S3_BUCKET", ""),

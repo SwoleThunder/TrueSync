@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/zkvault/vault/internal/providers"
 )
@@ -88,7 +89,7 @@ func (p *LocalProvider) List(ctx context.Context, prefix string) ([]string, erro
 			}
 			return err
 		}
-		if info.IsDir() || strings.HasPrefix(info.Name(), ".put-") {
+		if info.IsDir() || strings.HasPrefix(info.Name(), ".put-") || strings.HasPrefix(info.Name(), ".lock-") {
 			return nil
 		}
 		rel, err := filepath.Rel(p.root, path)
@@ -113,4 +114,37 @@ func (p *LocalProvider) Stat(ctx context.Context, key string) (providers.ObjectI
 		return providers.ObjectInfo{}, err
 	}
 	return providers.ObjectInfo{Key: key, Size: info.Size()}, nil
+}
+
+// AcquireLock creates an OS-atomic lockfile (O_CREATE|O_EXCL) with stale-lock recovery.
+func (p *LocalProvider) AcquireLock(ctx context.Context, name string, ttl time.Duration) (func() error, error) {
+	if err := os.MkdirAll(p.root, 0700); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(p.root, ".lock-"+name)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_, _ = f.WriteString(time.Now().UTC().Format(time.RFC3339Nano))
+			_ = f.Close()
+			return func() error {
+				if rmErr := os.Remove(lockPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					return rmErr
+				}
+				return nil
+			}, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > ttl {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }

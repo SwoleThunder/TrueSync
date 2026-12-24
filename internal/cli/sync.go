@@ -9,7 +9,6 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/zkvault/vault/internal/config"
-	"github.com/zkvault/vault/internal/crypto"
 	"github.com/zkvault/vault/internal/engine"
 	truesync "github.com/zkvault/vault/internal/sync"
 )
@@ -23,16 +22,13 @@ func init() {
 	catCmd.Run = runCat
 }
 
-// loadVaultKey parses VAULT_RECOVERY_CODE and applies the optional personal pepper.
+// loadVaultKey loads MasterKey from VAULT_RECOVERY_CODE or VAULT_KEYFILE_PATH + VAULT_PASSPHRASE.
 func loadVaultKey(cfg *config.Config) ([]byte, error) {
-	recoveryCode := os.Getenv("VAULT_RECOVERY_CODE")
-	if recoveryCode == "" {
-		return nil, fmt.Errorf("VAULT_RECOVERY_CODE environment variable not set")
-	}
-	masterKey, err := crypto.ParseRecoveryCode(recoveryCode)
+	masterKey, err := loadMasterKeyFromConfig(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("invalid recovery code: %w", err)
+		return nil, err
 	}
+	defer clear(masterKey)
 	return masterKey.DeriveVaultKey(cfg.PersonalPepper), nil
 }
 
