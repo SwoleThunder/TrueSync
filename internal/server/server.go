@@ -76,6 +76,7 @@ func newBaseServer(cfg *config.Config) *Server {
 	mux.Handle("/api/benchmark", s.authMiddleware(http.HandlerFunc(s.handleBenchmark)))
 	s.registerMaintenanceRoutes(mux)
 	s.registerPairingRoutes(mux)
+	s.registerKeyRoutes(mux)
 	mux.Handle("/api/file", vaultRoute(s.handleDelete))
 	mux.Handle("/", s.authMiddleware(http.HandlerFunc(s.handleUI)))
 

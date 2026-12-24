@@ -40,9 +40,36 @@ func resolveKeyfilePath(cfg *config.Config, override string) string {
 	return cfg.VaultKeyfilePath
 }
 
+// readPassphraseFile reads a secret file (e.g. /run/secrets/vault_passphrase) and strips trailing newlines.
+func readPassphraseFile(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("failed reading VAULT_PASSPHRASE_FILE (%s): %w", path, err)
+	}
+	defer clear(raw)
+	pass := strings.TrimRight(string(raw), "\r\n")
+	if pass == "" {
+		return "", fmt.Errorf("VAULT_PASSPHRASE_FILE (%s) is empty", path)
+	}
+	return pass, nil
+}
+
+// resolveConfiguredPassphrase returns VAULT_PASSPHRASE if set, otherwise reads VAULT_PASSPHRASE_FILE.
+func resolveConfiguredPassphrase(cfg *config.Config) (string, error) {
+	if pass := os.Getenv("VAULT_PASSPHRASE"); pass != "" {
+		return pass, nil
+	}
+	if cfg != nil && strings.TrimSpace(cfg.VaultPassphraseFile) != "" {
+		return readPassphraseFile(strings.TrimSpace(cfg.VaultPassphraseFile))
+	}
+	return "", nil
+}
+
 func readSecretEnvOrPrompt(envKey, prompt string) (string, error) {
-	if val := os.Getenv(envKey); val != "" {
-		return val, nil
+	if envKey != "" {
+		if val := os.Getenv(envKey); val != "" {
+			return val, nil
+		}
 	}
 	fmt.Fprint(os.Stderr, prompt)
 	fd := int(os.Stdin.Fd())
@@ -64,8 +91,10 @@ func readSecretEnvOrPrompt(envKey, prompt string) (string, error) {
 
 // readConfirmedPassphrase reads a passphrase twice interactively to prevent typos (bypassed when envKey is set).
 func readConfirmedPassphrase(envKey, prompt, confirmPrompt string) (string, error) {
-	if val := os.Getenv(envKey); val != "" {
-		return val, nil
+	if envKey != "" {
+		if val := os.Getenv(envKey); val != "" {
+			return val, nil
+		}
 	}
 	first, err := readSecretEnvOrPrompt("", prompt)
 	if err != nil {
@@ -84,15 +113,18 @@ func readConfirmedPassphrase(envKey, prompt, confirmPrompt string) (string, erro
 	return first, nil
 }
 
-// loadMasterKeyFromConfig resolves MasterKey from VAULT_RECOVERY_CODE or VAULT_KEYFILE_PATH + VAULT_PASSPHRASE.
+// loadMasterKeyFromConfig resolves MasterKey from VAULT_RECOVERY_CODE or VAULT_KEYFILE_PATH + VAULT_PASSPHRASE(_FILE).
 func loadMasterKeyFromConfig(cfg *config.Config) (crypto.MasterKey, error) {
 	if recoveryCode := os.Getenv("VAULT_RECOVERY_CODE"); recoveryCode != "" {
 		return crypto.ParseRecoveryCode(recoveryCode)
 	}
 	if crypto.KeyfileExists(cfg.VaultKeyfilePath) {
-		pass := os.Getenv("VAULT_PASSPHRASE")
+		pass, err := resolveConfiguredPassphrase(cfg)
+		if err != nil {
+			return nil, err
+		}
 		if pass == "" {
-			return nil, fmt.Errorf("keyfile %s found; set VAULT_PASSPHRASE (or VAULT_RECOVERY_CODE) to unlock", cfg.VaultKeyfilePath)
+			return nil, fmt.Errorf("keyfile %s found; set VAULT_PASSPHRASE, VAULT_PASSPHRASE_FILE, or VAULT_RECOVERY_CODE to unlock", cfg.VaultKeyfilePath)
 		}
 		kf, err := crypto.LoadKeyfile(cfg.VaultKeyfilePath)
 		if err != nil {
@@ -185,10 +217,17 @@ var keyVerifyCmd = &cobra.Command{
 			slog.Error("Failed loading keyfile", "path", path, "error", err)
 			os.Exit(1)
 		}
-		pass, err := readSecretEnvOrPrompt("VAULT_PASSPHRASE", "Keyfile Passphrase: ")
+		pass, err := resolveConfiguredPassphrase(cfg)
 		if err != nil {
-			slog.Error("Failed reading passphrase", "error", err)
+			slog.Error("Failed reading passphrase file", "error", err)
 			os.Exit(1)
+		}
+		if pass == "" {
+			pass, err = readSecretEnvOrPrompt("VAULT_PASSPHRASE", "Keyfile Passphrase: ")
+			if err != nil {
+				slog.Error("Failed reading passphrase", "error", err)
+				os.Exit(1)
+			}
 		}
 		mk, err := crypto.OpenKeyfile(kf, pass)
 		if err != nil {
@@ -226,10 +265,17 @@ var rekeyCmd = &cobra.Command{
 				slog.Error("Keyfile not found and VAULT_RECOVERY_CODE not set", "path", path)
 				os.Exit(1)
 			}
-			oldPass, err := readSecretEnvOrPrompt("VAULT_PASSPHRASE", "Current Keyfile Passphrase: ")
+			oldPass, err := resolveConfiguredPassphrase(cfg)
 			if err != nil {
-				slog.Error("Failed reading current passphrase", "error", err)
+				slog.Error("Failed reading passphrase file", "error", err)
 				os.Exit(1)
+			}
+			if oldPass == "" {
+				oldPass, err = readSecretEnvOrPrompt("VAULT_PASSPHRASE", "Current Keyfile Passphrase: ")
+				if err != nil {
+					slog.Error("Failed reading current passphrase", "error", err)
+					os.Exit(1)
+				}
 			}
 			mk, err := crypto.OpenKeyfile(origKF, oldPass)
 			if err != nil {

@@ -2,14 +2,14 @@ package crypto
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base32"
 	"fmt"
+	"io"
 	"strings"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/hkdf"
-	"crypto/sha256"
-	"io"
 )
 
 // MasterKey represents the 256-bit vault master key
@@ -55,7 +55,8 @@ func ParseRecoveryCode(code string) (MasterKey, error) {
 // DeriveVaultKey mixes the MasterKey with an optional personal pepper
 func (m MasterKey) DeriveVaultKey(pepper string) []byte {
 	if pepper == "" {
-		return m
+		// Return an independent copy so clearing the derived key never zeroes MasterKey.
+		return append([]byte(nil), m...)
 	}
 
 	// Use Argon2id to strengthen the pepper before mixing

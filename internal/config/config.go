@@ -29,6 +29,7 @@ type Config struct {
 	VaultSyncPath         string
 	VaultManifestKey      string
 	VaultKeyfilePath      string
+	VaultPassphraseFile   string
 	MaxFileVersions       int
 	SyncPollIntervalSec   int
 	SyncDebounceSec       int
@@ -70,6 +71,7 @@ func LoadConfig() *Config {
 		VaultSyncPath:         getEnv("VAULT_SYNC_PATH", "./sync"),
 		VaultManifestKey:      getEnv("VAULT_MANIFEST_KEY", "manifest.zkv"),
 		VaultKeyfilePath:      getEnv("VAULT_KEYFILE_PATH", "./storage/vault/vault.key"),
+		VaultPassphraseFile:   getEnv("VAULT_PASSPHRASE_FILE", ""),
 		MaxFileVersions:       getEnvInt("MAX_FILE_VERSIONS", 5),
 		SyncPollIntervalSec:   getEnvInt("SYNC_POLL_INTERVAL_SEC", 2),
 		SyncDebounceSec:       getEnvInt("SYNC_DEBOUNCE_SEC", 3),
