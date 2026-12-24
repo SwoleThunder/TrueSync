@@ -7,8 +7,9 @@
 *.recovery
 *.zkv
 
-# Local vault storage, test data, and databases (keep golden fixtures tracked)
+# Local vault storage, sync folder, test data, and databases (keep golden fixtures tracked)
 /storage/
+/sync/
 /vault-data/
 /data/
 /tmp/

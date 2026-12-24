@@ -10,9 +10,42 @@ services:
     # Load runtime settings strictly from local .env file
     env_file:
       - .env
-    # Persist encrypted vault data and temp staging outside container
+    # Mount local storage/state and user sync directories into the container
     volumes:
       - ${VAULT_HOST_STORAGE_PATH:-./storage}:/app/storage
+      - ${VAULT_HOST_SYNC_PATH:-./sync}:/app/sync
     # Prevent privilege escalation inside container
     security_opt:
       - no-new-privileges:true
+
+  s3-init:
+    # Set named volume ownership to RustFS's non-root UID/GID (10001:10001)
+    image: alpine:latest
+    command: ["chown", "-R", "10001:10001", "/data"]
+    volumes:
+      - s3_data:/data
+    restart: "no"
+
+  s3:
+    # Local S3-compatible object store (RustFS) for plug-and-play cloud sync testing
+    image: rustfs/rustfs:latest
+    container_name: ${APP_NAME:-vault}-s3
+    restart: unless-stopped
+    depends_on:
+      s3-init:
+        condition: service_completed_successfully
+    environment:
+      - RUSTFS_VOLUMES=/data
+      - RUSTFS_ADDRESS=0.0.0.0:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
+      - RUSTFS_CONSOLE_ENABLE=true
+      - RUSTFS_ACCESS_KEY=${S3_ACCESS_KEY:-truesyncadmin}
+      - RUSTFS_SECRET_KEY=${S3_SECRET_KEY:-truesyncsecret123}
+    ports:
+      - "${S3_API_PORT:-9000}:9000"
+      - "${S3_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - s3_data:/data
+
+volumes:
+  s3_data:

@@ -83,6 +83,7 @@ func runLock(cmd *cobra.Command, args []string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	pool.Start(ctx)
+	defer pool.Close()
 
 	// 4. Select chunk size and encrypt stream
 	chunkSize := cfg.ChunkSizeSmall
@@ -96,6 +97,17 @@ func runLock(cmd *cobra.Command, args []string) {
 		slog.Error("Encryption failed", "error", err)
 		os.Remove(outputPath)
 		return
+	}
+
+	// 5. Optionally delete the original plaintext file once encryption succeeds
+	if removeSource {
+		inFile.Close()
+		outFile.Close()
+		if err := os.Remove(inputPath); err != nil {
+			slog.Error("Failed to remove original file", "file", inputPath, "error", err)
+		} else {
+			slog.Info("Removed original plaintext file", "file", inputPath)
+		}
 	}
 
 	slog.Info("Encryption complete", "output", outputPath)
@@ -143,6 +155,7 @@ func runUnlock(cmd *cobra.Command, args []string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	pool.Start(ctx)
+	defer pool.Close()
 
 	slog.Info("Starting decryption", "file", inputPath)
 	err = v1.DecryptFile(ctx, vaultKey, inFile, outFile, pool)
@@ -150,6 +163,17 @@ func runUnlock(cmd *cobra.Command, args []string) {
 		slog.Error("Decryption failed", "error", err)
 		os.Remove(outputPath)
 		return
+	}
+
+	// 4. Optionally delete the encrypted .zkv file once decryption succeeds
+	if removeSource {
+		inFile.Close()
+		outFile.Close()
+		if err := os.Remove(inputPath); err != nil {
+			slog.Error("Failed to remove encrypted file", "file", inputPath, "error", err)
+		} else {
+			slog.Info("Removed encrypted file", "file", inputPath)
+		}
 	}
 
 	slog.Info("Decryption complete", "output", outputPath)

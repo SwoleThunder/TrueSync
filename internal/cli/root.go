@@ -10,6 +10,9 @@ import (
 	"github.com/zkvault/vault/internal/crypto"
 )
 
+// removeSource toggles optional deletion of the input file after lock/unlock succeeds.
+var removeSource bool
+
 // rootCmd defines the top-level CLI entry point.
 var rootCmd = &cobra.Command{
 	Use:   "vault",
@@ -25,11 +28,17 @@ func Execute() {
 	}
 }
 
-// init registers all Phase 1 CLI subcommands.
+// init registers all CLI subcommands and flags.
 func init() {
+	lockCmd.Flags().BoolVar(&removeSource, "remove", false, "Remove the original plaintext file after successful encryption")
+	unlockCmd.Flags().BoolVar(&removeSource, "remove", false, "Remove the encrypted .zkv file after successful decryption")
+
 	rootCmd.AddCommand(initCmd)
 	rootCmd.AddCommand(lockCmd)
 	rootCmd.AddCommand(unlockCmd)
+	rootCmd.AddCommand(pushCmd)
+	rootCmd.AddCommand(pullCmd)
+	rootCmd.AddCommand(lsCmd)
 	rootCmd.AddCommand(verifyCmd)
 	rootCmd.AddCommand(benchmarkCmd)
 }
@@ -69,6 +78,27 @@ var unlockCmd = &cobra.Command{
 	Use:   "unlock [file]",
 	Short: "Decrypt a .zkv vault file",
 	Args:  cobra.ExactArgs(1),
+}
+
+// pushCmd encrypts and uploads changed files from a local folder to cloud/remote storage.
+var pushCmd = &cobra.Command{
+	Use:   "push [dir]",
+	Short: "Encrypt and sync local files to the configured storage backend",
+	Args:  cobra.MaximumNArgs(1),
+}
+
+// pullCmd downloads and decrypts all vault files from cloud/remote storage into a local folder.
+var pullCmd = &cobra.Command{
+	Use:   "pull [dir]",
+	Short: "Download and decrypt vault files from the configured storage backend",
+	Args:  cobra.MaximumNArgs(1),
+}
+
+// lsCmd lists encrypted objects stored in the configured storage backend.
+var lsCmd = &cobra.Command{
+	Use:   "ls",
+	Short: "List encrypted objects stored in the remote vault",
+	Args:  cobra.NoArgs,
 }
 
 // verifyCmd compares two files byte-for-byte via SHA-256.
