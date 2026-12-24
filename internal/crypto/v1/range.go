@@ -12,19 +12,31 @@ import (
 // RangeFetcher retrieves an inclusive byte range [start, end] from an encrypted ZKV1 object.
 type RangeFetcher func(ctx context.Context, start, end int64) (io.ReadCloser, error)
 
-// RangeReader provides authenticated random-access io.ReadSeeker over a ZKV1 ciphertext object.
+// chunkSlot tracks an in-flight or completed chunk decryption.
+type chunkSlot struct {
+	ready chan struct{}
+	plain []byte
+	err   error
+}
+
+// RangeReader provides authenticated random-access io.ReadSeeker over a ZKV1 ciphertext object
+// with optional bounded background read-ahead for high-bitrate streaming.
 type RangeReader struct {
-	ctx          context.Context
-	fetch        RangeFetcher
-	header       *Header
-	headerBytes  []byte
-	fileKey      []byte
-	tagOverhead  uint64
-	numChunks    uint64
-	pos          int64
-	mu           sync.Mutex
-	cachedIdx    int64
-	cachedPlain  []byte
+	cancelCtx   context.Context
+	cancel      context.CancelFunc
+	fetch       RangeFetcher
+	header      *Header
+	headerBytes []byte
+	fileKey     []byte
+	tagOverhead uint64
+	numChunks   uint64
+
+	mu        sync.Mutex
+	pos       int64
+	readahead int
+	slots     map[uint64]*chunkSlot
+	closed    bool
+	wg        sync.WaitGroup
 }
 
 // OpenRangeReader reads the 112-byte ZKV1 header, unwraps the file key, and prepares seekable chunk reads.
@@ -81,16 +93,29 @@ func OpenRangeReader(ctx context.Context, masterKey []byte, fetch RangeFetcher) 
 		numChunks = (header.OriginalSize + cs - 1) / cs
 	}
 
+	cancelCtx, cancel := context.WithCancel(ctx)
 	return &RangeReader{
-		ctx:         ctx,
+		cancelCtx:   cancelCtx,
+		cancel:      cancel,
 		fetch:       fetch,
 		header:      header,
 		headerBytes: headerBytes,
 		fileKey:     fileKey,
 		tagOverhead: tagOverhead,
 		numChunks:   numChunks,
-		cachedIdx:   -1,
+		slots:       make(map[uint64]*chunkSlot),
 	}, nil
+}
+
+// SetReadahead configures how many sequential chunks ahead of the current cursor are prefetched.
+// Values <= 0 disable background prefetching (single-chunk on-demand mode).
+func (r *RangeReader) SetReadahead(chunks int) {
+	if chunks < 0 {
+		chunks = 0
+	}
+	r.mu.Lock()
+	r.readahead = chunks
+	r.mu.Unlock()
 }
 
 // Size returns the authenticated original plaintext byte length from the ZKV1 header.
@@ -127,32 +152,66 @@ func (r *RangeReader) Seek(offset int64, whence int) (int64, error) {
 	return r.pos, nil
 }
 
-// Read decrypts only the chunk containing the current cursor and copies plaintext into p.
+// Read decrypts the chunk containing the current cursor (prefetching upcoming chunks if enabled)
+// and copies plaintext into p.
 func (r *RangeReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	origSize := int64(r.header.OriginalSize)
-	if r.pos >= origSize {
-		return 0, io.EOF
-	}
-
 	chunkSize := int64(r.header.ChunkSize)
-	chunkIdx := r.pos / chunkSize
-	offsetInChunk := r.pos % chunkSize
 
-	plainChunk, err := r.loadChunkLocked(uint64(chunkIdx))
-	if err != nil {
-		return 0, err
+	for {
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return 0, io.ErrClosedPipe
+		}
+		if r.pos >= origSize {
+			r.mu.Unlock()
+			return 0, io.EOF
+		}
+
+		chunkIdx := uint64(r.pos / chunkSize)
+		offsetInChunk := r.pos % chunkSize
+
+		slot := r.ensureSlotLocked(chunkIdx)
+		r.schedulePrefetchLocked(chunkIdx)
+		r.evictOutsideWindowLocked(chunkIdx)
+		r.mu.Unlock()
+
+		// Wait outside the mutex so parallel prefetch goroutines and cancels proceed freely.
+		select {
+		case <-slot.ready:
+		case <-r.cancelCtx.Done():
+			return 0, r.cancelCtx.Err()
+		}
+
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return 0, io.ErrClosedPipe
+		}
+		if slot.err != nil {
+			if r.slots[chunkIdx] == slot {
+				delete(r.slots, chunkIdx)
+			}
+			err := slot.err
+			r.mu.Unlock()
+			return 0, err
+		}
+		// If a concurrent reader evicted this slot while we waited, retry cleanly.
+		if r.slots[chunkIdx] != slot {
+			r.mu.Unlock()
+			continue
+		}
+
+		n := copy(p, slot.plain[offsetInChunk:])
+		r.pos += int64(n)
+		r.mu.Unlock()
+		return n, nil
 	}
-
-	n := copy(p, plainChunk[offsetInChunk:])
-	r.pos += int64(n)
-	return n, nil
 }
 
 // WriteRange seeks to offset and streams up to length decrypted bytes (or until EOF if length < 0) into dst.
@@ -166,23 +225,97 @@ func (r *RangeReader) WriteRange(offset, length int64, dst io.Writer) (int64, er
 	return io.CopyN(dst, r, length)
 }
 
-// Close wipes sensitive key material and cached plaintext from memory.
+// Close cancels in-flight prefetches, waits for them to exit, and wipes keys and cached plaintext.
 func (r *RangeReader) Close() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	cancel := r.cancel
+	r.mu.Unlock()
 
+	cancel()
+	r.wg.Wait()
+
+	r.mu.Lock()
 	clear(r.fileKey)
-	clear(r.cachedPlain)
-	r.cachedPlain = nil
-	r.cachedIdx = -1
+	for idx, slot := range r.slots {
+		clear(slot.plain)
+		slot.plain = nil
+		delete(r.slots, idx)
+	}
+	r.mu.Unlock()
 	return nil
 }
 
-// loadChunkLocked fetches and authenticates a single chunk, returning the cached copy on repeat hits.
-func (r *RangeReader) loadChunkLocked(idx uint64) ([]byte, error) {
-	if int64(idx) == r.cachedIdx && r.cachedPlain != nil {
-		return r.cachedPlain, nil
+// ensureSlotLocked returns an existing slot for idx or starts a new background fetch+decrypt.
+func (r *RangeReader) ensureSlotLocked(idx uint64) *chunkSlot {
+	if slot, ok := r.slots[idx]; ok {
+		return slot
 	}
+	slot := &chunkSlot{ready: make(chan struct{})}
+	r.slots[idx] = slot
+	r.wg.Add(1)
+	go r.fetchAndDecrypt(idx, slot)
+	return slot
+}
+
+// schedulePrefetchLocked queues up to r.readahead sequential chunks past currentIdx.
+func (r *RangeReader) schedulePrefetchLocked(currentIdx uint64) {
+	if r.readahead <= 0 || r.numChunks == 0 {
+		return
+	}
+	limit := currentIdx + uint64(r.readahead)
+	if limit >= r.numChunks {
+		limit = r.numChunks - 1
+	}
+	for next := currentIdx + 1; next <= limit; next++ {
+		r.ensureSlotLocked(next)
+	}
+}
+
+// evictOutsideWindowLocked keeps memory strictly bounded to [currentIdx, currentIdx+readahead].
+func (r *RangeReader) evictOutsideWindowLocked(currentIdx uint64) {
+	maxKeep := currentIdx + uint64(r.readahead)
+	for idx, slot := range r.slots {
+		if idx < currentIdx || idx > maxKeep {
+			delete(r.slots, idx)
+			select {
+			case <-slot.ready:
+				clear(slot.plain)
+				slot.plain = nil
+			default:
+				// Still in-flight; fetchAndDecrypt will zeroize plaintext upon completion.
+			}
+		}
+	}
+}
+
+// fetchAndDecrypt retrieves one encrypted chunk over RangeFetcher and authenticates it.
+func (r *RangeReader) fetchAndDecrypt(idx uint64, slot *chunkSlot) {
+	defer r.wg.Done()
+
+	plain, err := r.decryptSingleChunk(idx)
+
+	r.mu.Lock()
+	if r.closed || r.slots[idx] != slot {
+		// Evicted or closed while in-flight; wipe plaintext immediately.
+		clear(plain)
+		slot.err = err
+		close(slot.ready)
+		r.mu.Unlock()
+		return
+	}
+	slot.plain = plain
+	slot.err = err
+	close(slot.ready)
+	r.mu.Unlock()
+}
+
+// decryptSingleChunk fetches and decrypts a single ZKV1 chunk without holding r.mu.
+func (r *RangeReader) decryptSingleChunk(idx uint64) ([]byte, error) {
 	if idx >= r.numChunks {
 		return nil, io.EOF
 	}
@@ -201,7 +334,7 @@ func (r *RangeReader) loadChunkLocked(idx uint64) ([]byte, error) {
 	encLen := plainLen + r.tagOverhead
 	encEnd := encStart + encLen - 1
 
-	rc, err := r.fetch(r.ctx, int64(encStart), int64(encEnd))
+	rc, err := r.fetch(r.cancelCtx, int64(encStart), int64(encEnd))
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch encrypted chunk %d: %w", idx, err)
 	}
@@ -222,10 +355,5 @@ func (r *RangeReader) loadChunkLocked(idx uint64) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("chunk %d authentication failed: %w", idx, err)
 	}
-
-	// Wipe previous cached plaintext before swapping to the newly decrypted chunk.
-	clear(r.cachedPlain)
-	r.cachedIdx = int64(idx)
-	r.cachedPlain = plain
 	return plain, nil
 }

@@ -306,7 +306,7 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]string{"path": cleanPath})
 }
 
-// handleDownload streams decrypted chunks on demand via ZKV1 RangeReader (zero temp files, instant video seeking).
+// handleDownload streams decrypted chunks on demand via ZKV1 RangeReader with ETag/If-Range support.
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -351,6 +351,10 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 
 	if ct := mime.TypeByExtension(path.Ext(relPath)); ct != "" {
 		w.Header().Set("Content-Type", ct)
+	}
+	// Expose strong ETag before ServeContent so browsers and media players get If-Range and 304 caching.
+	if etag := entryETag(entry); etag != "" {
+		w.Header().Set("ETag", etag)
 	}
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, disposition, fileName))
 	w.Header().Set("X-Content-Type-Options", "nosniff")

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"golang.org/x/net/webdav"
+	"github.com/zkvault/vault/internal/crypto/v1"
 	truesync "github.com/zkvault/vault/internal/sync"
 )
 
@@ -146,7 +147,7 @@ func (fs *VaultFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	return nil, os.ErrNotExist
 }
 
-// OpenFile opens a vault directory for listing, decrypts a file for reading, or opens an in-memory write buffer.
+// OpenFile opens a directory for listing, a lazy seekable RangeReader for reading, or a write buffer.
 func (fs *VaultFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	rel, err := normalizeDAVPath(name)
 	if err != nil {
@@ -206,18 +207,18 @@ func (fs *VaultFS) OpenFile(ctx context.Context, name string, flag int, perm os.
 		}, nil
 	}
 
+	// Read-only files stream chunks lazily on demand without buffering full payloads in RAM.
 	if rel != "" {
 		if entry, ok := manifest.Files[rel]; ok {
-			data, _, err := fs.syncer.GetBytes(ctx, rel)
-			if err != nil {
-				return nil, err
-			}
 			return &davFile{
-				fs:      fs,
-				ctx:     ctx,
-				relPath: rel,
-				buf:     data,
-				modTime: entryModTime(entry),
+				fs:        fs,
+				ctx:       ctx,
+				relPath:   rel,
+				streaming: true,
+				entry:     entry,
+				size:      entry.Size,
+				etag:      entryETag(entry),
+				modTime:   entryModTime(entry),
 			}, nil
 		}
 	}
@@ -326,25 +327,54 @@ func (fs *VaultFS) listChildrenLocked(manifest *truesync.Manifest, parentRel str
 	return result
 }
 
-// davFile implements webdav.File using in-memory buffers so plaintext never hits disk.
+// davFile implements webdav.File using lazy RangeReader streaming for reads and memory buffers for writes.
 type davFile struct {
-	fs       *VaultFS
-	ctx      context.Context
-	relPath  string
-	name     string
-	isDir    bool
-	writable bool
-	buf      []byte
-	pos      int64
-	modTime  time.Time
-	children []os.FileInfo
-	dirPos   int
-	closed   bool
+	fs        *VaultFS
+	ctx       context.Context
+	relPath   string
+	name      string
+	isDir     bool
+	writable  bool
+	streaming bool
+	entry     truesync.FileEntry
+	rr        *v1.RangeReader
+	size      int64
+	etag      string
+	buf       []byte
+	pos       int64
+	modTime   time.Time
+	children  []os.FileInfo
+	dirPos    int
+	closed    bool
 }
 
 func (f *davFile) Read(p []byte) (int, error) {
 	if f.isDir {
 		return 0, os.ErrInvalid
+	}
+	if f.streaming {
+		if f.closed {
+			return 0, os.ErrClosed
+		}
+		if f.pos >= f.size {
+			return 0, io.EOF
+		}
+		if f.rr == nil {
+			rr, err := f.fs.syncer.OpenRangeReader(f.ctx, f.entry)
+			if err != nil {
+				return 0, err
+			}
+			if f.pos > 0 {
+				if _, err := rr.Seek(f.pos, io.SeekStart); err != nil {
+					_ = rr.Close()
+					return 0, err
+				}
+			}
+			f.rr = rr
+		}
+		n, err := f.rr.Read(p)
+		f.pos += int64(n)
+		return n, err
 	}
 	if f.pos >= int64(len(f.buf)) {
 		return 0, io.EOF
@@ -379,6 +409,11 @@ func (f *davFile) Seek(offset int64, whence int) (int64, error) {
 		return 0, os.ErrInvalid
 	}
 
+	totalSize := int64(len(f.buf))
+	if f.streaming {
+		totalSize = f.size
+	}
+
 	var next int64
 	switch whence {
 	case io.SeekStart:
@@ -386,7 +421,7 @@ func (f *davFile) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		next = f.pos + offset
 	case io.SeekEnd:
-		next = int64(len(f.buf)) + offset
+		next = totalSize + offset
 	default:
 		return 0, os.ErrInvalid
 	}
@@ -394,6 +429,11 @@ func (f *davFile) Seek(offset int64, whence int) (int64, error) {
 		return 0, os.ErrInvalid
 	}
 	f.pos = next
+	if f.rr != nil {
+		if _, err := f.rr.Seek(next, io.SeekStart); err != nil {
+			return 0, err
+		}
+	}
 	return f.pos, nil
 }
 
@@ -423,20 +463,30 @@ func (f *davFile) Stat() (os.FileInfo, error) {
 	if name == "" {
 		name = path.Base(f.relPath)
 	}
+	size := int64(len(f.buf))
+	if f.streaming {
+		size = f.size
+	}
 	return &davFileInfo{
 		name:    name,
-		size:    int64(len(f.buf)),
+		size:    size,
 		isDir:   f.isDir,
 		modTime: f.modTime,
+		etag:    f.etag,
 	}, nil
 }
 
-// Close commits writable in-memory buffers to the encrypted vault via PutBytes.
+// Close releases active RangeReader resources or commits writable buffers via PutBytes.
 func (f *davFile) Close() error {
 	if f.closed {
 		return nil
 	}
 	f.closed = true
+	if f.rr != nil {
+		err := f.rr.Close()
+		f.rr = nil
+		return err
+	}
 	if !f.writable {
 		return nil
 	}
@@ -448,12 +498,13 @@ func (f *davFile) Close() error {
 	return err
 }
 
-// davFileInfo implements os.FileInfo for vault files and directories.
+// davFileInfo implements os.FileInfo and webdav.ETager for vault files and directories.
 type davFileInfo struct {
 	name    string
 	size    int64
 	isDir   bool
 	modTime time.Time
+	etag    string
 }
 
 func (i *davFileInfo) Name() string { return i.name }
@@ -467,6 +518,24 @@ func (i *davFileInfo) Mode() os.FileMode {
 func (i *davFileInfo) ModTime() time.Time { return i.modTime }
 func (i *davFileInfo) IsDir() bool        { return i.isDir }
 func (i *davFileInfo) Sys() any           { return nil }
+
+// ETag supplies a content-addressed strong ETag for WebDAV caching and If-Range media seeking.
+func (i *davFileInfo) ETag(ctx context.Context) (string, error) {
+	if i.etag == "" {
+		return "", webdav.ErrNotImplemented
+	}
+	return i.etag, nil
+}
+
+func entryETag(entry truesync.FileEntry) string {
+	if entry.SHA256 != "" {
+		return `"` + entry.SHA256 + `"`
+	}
+	if entry.ObjectKey != "" {
+		return `"` + entry.ObjectKey + `"`
+	}
+	return ""
+}
 
 func entryModTime(entry truesync.FileEntry) time.Time {
 	if !entry.SyncedAt.IsZero() {
@@ -484,5 +553,6 @@ func entryFileInfo(name string, entry truesync.FileEntry) os.FileInfo {
 		size:    entry.Size,
 		isDir:   false,
 		modTime: entryModTime(entry),
+		etag:    entryETag(entry),
 	}
 }

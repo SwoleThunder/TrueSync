@@ -97,12 +97,18 @@ func (s *Syncer) StatEntry(ctx context.Context, relPath string) (FileEntry, erro
 	return entry, nil
 }
 
-// OpenRangeReader opens a seekable, chunk-on-demand ZKV1 reader backed by provider.GetRange().
+// OpenRangeReader opens a seekable, chunk-on-demand ZKV1 reader backed by provider.GetRange()
+// with configurable background read-ahead for high-bitrate streaming.
 func (s *Syncer) OpenRangeReader(ctx context.Context, entry FileEntry) (*v1.RangeReader, error) {
 	fetcher := func(fetchCtx context.Context, start, end int64) (io.ReadCloser, error) {
 		return s.provider.GetRange(fetchCtx, entry.ObjectKey, start, end)
 	}
-	return v1.OpenRangeReader(ctx, s.vaultKey, fetcher)
+	rr, err := v1.OpenRangeReader(ctx, s.vaultKey, fetcher)
+	if err != nil {
+		return nil, err
+	}
+	rr.SetReadahead(s.cfg.StreamReadaheadChunks)
+	return rr, nil
 }
 
 // OpenPathRangeReader resolves relPath in manifest.zkv and opens a random-access ZKV1 reader.
