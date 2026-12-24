@@ -7,7 +7,7 @@
 *.recovery
 *.zkv
 
-# Local vault storage, sync folder, test data, and databases (keep golden fixtures tracked)
+# Local vault storage, sync folder, test data, and databases
 /storage/
 /sync/
 /vault-data/
@@ -16,7 +16,11 @@
 *.db
 *.db-shm
 *.db-wal
+
+# Keep permanent backward-compatibility golden fixtures tracked in Git
+!tests/fixtures/
 !tests/fixtures/**
+!tests/fixtures/**/*.zkv
 
 # Go binaries, coverage, and build outputs
 /bin/

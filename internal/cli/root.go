@@ -10,8 +10,12 @@ import (
 	"github.com/zkvault/vault/internal/crypto"
 )
 
-// removeSource toggles optional deletion of the input file after lock/unlock succeeds.
-var removeSource bool
+// CLI flag state bound to subcommands.
+var (
+	removeSource    bool
+	lsRaw           bool
+	benchmarkSizeMB int
+)
 
 // rootCmd defines the top-level CLI entry point.
 var rootCmd = &cobra.Command{
@@ -32,12 +36,15 @@ func Execute() {
 func init() {
 	lockCmd.Flags().BoolVar(&removeSource, "remove", false, "Remove the original plaintext file after successful encryption")
 	unlockCmd.Flags().BoolVar(&removeSource, "remove", false, "Remove the encrypted .zkv file after successful decryption")
+	lsCmd.Flags().BoolVar(&lsRaw, "raw", false, "Show raw opaque remote object keys without decrypting manifest.zkv")
+	benchmarkCmd.Flags().IntVar(&benchmarkSizeMB, "size-mb", 0, "Payload size in MiB for benchmark runs (defaults to BENCHMARK_SIZE_MB)")
 
 	rootCmd.AddCommand(initCmd)
 	rootCmd.AddCommand(lockCmd)
 	rootCmd.AddCommand(unlockCmd)
 	rootCmd.AddCommand(pushCmd)
 	rootCmd.AddCommand(pullCmd)
+	rootCmd.AddCommand(watchCmd)
 	rootCmd.AddCommand(lsCmd)
 	rootCmd.AddCommand(verifyCmd)
 	rootCmd.AddCommand(benchmarkCmd)
@@ -61,7 +68,6 @@ var initCmd = &cobra.Command{
 		fmt.Printf("Recovery Code: %s\n", code)
 		fmt.Println("")
 
-		// In a real app, we might save an encrypted config file here
 		slog.Info("Vault initialized successfully")
 	},
 }
@@ -80,24 +86,31 @@ var unlockCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 }
 
-// pushCmd encrypts and uploads changed files from a local folder to cloud/remote storage.
+// pushCmd encrypts and uploads changed files and deletions to cloud/remote storage.
 var pushCmd = &cobra.Command{
 	Use:   "push [dir]",
-	Short: "Encrypt and sync local files to the configured storage backend",
+	Short: "Encrypt and sync local files and deletions to remote storage",
 	Args:  cobra.MaximumNArgs(1),
 }
 
-// pullCmd downloads and decrypts all vault files from cloud/remote storage into a local folder.
+// pullCmd downloads and decrypts vault files from cloud/remote storage into a local folder.
 var pullCmd = &cobra.Command{
 	Use:   "pull [dir]",
-	Short: "Download and decrypt vault files from the configured storage backend",
+	Short: "Download and decrypt vault files from remote storage",
 	Args:  cobra.MaximumNArgs(1),
 }
 
-// lsCmd lists encrypted objects stored in the configured storage backend.
+// watchCmd continuously monitors a directory and auto-pushes encrypted changes.
+var watchCmd = &cobra.Command{
+	Use:   "watch [dir]",
+	Short: "Continuously watch a folder and auto-sync encrypted changes",
+	Args:  cobra.MaximumNArgs(1),
+}
+
+// lsCmd lists decrypted manifest files (when key is set) or raw opaque remote objects.
 var lsCmd = &cobra.Command{
 	Use:   "ls",
-	Short: "List encrypted objects stored in the remote vault",
+	Short: "List files stored in the remote vault",
 	Args:  cobra.NoArgs,
 }
 
@@ -108,10 +121,11 @@ var verifyCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(2),
 }
 
-// benchmarkCmd measures multi-core encryption throughput.
+// benchmarkCmd measures multi-core encryption and decryption throughput.
 var benchmarkCmd = &cobra.Command{
 	Use:   "benchmark",
-	Short: "Run multi-core encryption benchmarks",
+	Short: "Run multi-core encryption and decryption throughput benchmarks",
+	Args:  cobra.NoArgs,
 }
 
 // SetupLogging configures the slog global logger based on config.

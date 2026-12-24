@@ -33,7 +33,7 @@ func loadVaultKey(cfg *config.Config) ([]byte, error) {
 	return masterKey.DeriveVaultKey(cfg.PersonalPepper), nil
 }
 
-// runPush encrypts changed files in the target directory and uploads them to storage.
+// runPush encrypts changed files, removes deleted files from remote storage, and updates manifest.zkv.
 func runPush(cmd *cobra.Command, args []string) {
 	cfg := config.LoadConfig()
 	targetDir := cfg.VaultSyncPath
@@ -67,10 +67,15 @@ func runPush(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	slog.Info("Push complete", "provider", cfg.StorageProvider, "uploaded", stats.Uploaded, "skipped", stats.Skipped)
+	slog.Info("Push complete",
+		"provider", cfg.StorageProvider,
+		"uploaded", stats.Uploaded,
+		"deleted", stats.Deleted,
+		"skipped", stats.Skipped,
+	)
 }
 
-// runPull downloads all encrypted .zkv objects from storage and decrypts them locally.
+// runPull downloads and decrypts missing or changed files from the remote vault.
 func runPull(cmd *cobra.Command, args []string) {
 	cfg := config.LoadConfig()
 	targetDir := cfg.VaultSyncPath
@@ -104,10 +109,14 @@ func runPull(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	slog.Info("Pull complete", "provider", cfg.StorageProvider, "downloaded", stats.Downloaded)
+	slog.Info("Pull complete",
+		"provider", cfg.StorageProvider,
+		"downloaded", stats.Downloaded,
+		"skipped", stats.Skipped,
+	)
 }
 
-// runList displays all encrypted object keys currently stored in the backend.
+// runList shows decrypted manifest entries when a key is present, or raw opaque keys otherwise.
 func runList(cmd *cobra.Command, args []string) {
 	cfg := config.LoadConfig()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -119,12 +128,43 @@ func runList(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
+	// Decrypt the zero-knowledge manifest when VAULT_RECOVERY_CODE is available and --raw is not set.
+	if !lsRaw && os.Getenv("VAULT_RECOVERY_CODE") != "" {
+		vaultKey, err := loadVaultKey(cfg)
+		if err != nil {
+			slog.Error("Key loading failed", "error", err)
+			os.Exit(1)
+		}
+
+		pool := engine.NewPool(cfg.MaxWorkers)
+		pool.Start(ctx)
+		defer pool.Close()
+
+		syncer := truesync.NewSyncer(cfg, provider, vaultKey, pool)
+		entries, hasManifest, err := syncer.ListDecrypted(ctx)
+		if err != nil {
+			slog.Error("Failed to decrypt remote manifest", "error", err)
+			os.Exit(1)
+		}
+		if hasManifest {
+			if len(entries) == 0 {
+				fmt.Println("Vault manifest is empty.")
+				return
+			}
+			fmt.Printf("%10s  %-40s  %s\n", "SIZE", "OPAQUE OBJECT", "PATH")
+			for _, e := range entries {
+				fmt.Printf("%10d  %-40s  %s\n", e.Size, e.ObjectKey, e.Path)
+			}
+			return
+		}
+	}
+
+	// Raw zero-knowledge view: only opaque object keys and ciphertext sizes visible to the server.
 	items, err := truesync.ListRemote(ctx, provider)
 	if err != nil {
 		slog.Error("Failed to list remote objects", "error", err)
 		os.Exit(1)
 	}
-
 	if len(items) == 0 {
 		fmt.Println("Remote vault is empty.")
 		return

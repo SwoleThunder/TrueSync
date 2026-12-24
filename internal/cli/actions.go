@@ -14,12 +14,11 @@ import (
 	"github.com/zkvault/vault/internal/engine"
 )
 
-// init binds execution handlers to the registered CLI commands.
+// init binds standalone file-operation handlers to their registered Cobra commands.
 func init() {
 	lockCmd.Run = runLock
 	unlockCmd.Run = runUnlock
 	verifyCmd.Run = runVerify
-	benchmarkCmd.Run = runBenchmark
 }
 
 // runVerify checks SHA-256 parity between an original and decrypted file.
@@ -35,11 +34,6 @@ func runVerify(cmd *cobra.Command, args []string) {
 		fmt.Println("Verification FAILURE: Files differ!")
 		os.Exit(1)
 	}
-}
-
-// runBenchmark runs the multi-core throughput benchmark placeholder.
-func runBenchmark(cmd *cobra.Command, args []string) {
-	slog.Info("Starting benchmark...")
 }
 
 // runLock encrypts a standalone input file into an authenticated .zkv file.

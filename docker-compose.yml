@@ -18,6 +18,29 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  watch:
+    # Optional background auto-sync daemon (start with: docker compose --profile watch up -d)
+    profiles:
+      - watch
+    build:
+      context: .
+      args:
+        - APP_NAME=${APP_NAME:-vault}
+    container_name: ${APP_NAME:-vault}-watch
+    restart: unless-stopped
+    depends_on:
+      - s3
+    env_file:
+      - .env
+    environment:
+      - VAULT_RECOVERY_CODE=${VAULT_RECOVERY_CODE:-}
+    command: ["watch"]
+    volumes:
+      - ${VAULT_HOST_STORAGE_PATH:-./storage}:/app/storage
+      - ${VAULT_HOST_SYNC_PATH:-./sync}:/app/sync
+    security_opt:
+      - no-new-privileges:true
+
   s3-init:
     # Set named volume ownership to RustFS's non-root UID/GID (10001:10001)
     image: alpine:latest
