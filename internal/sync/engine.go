@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	stdsync "sync"
 	"time"
 
 	"github.com/zkvault/vault/internal/config"
@@ -54,6 +55,13 @@ type Syncer struct {
 	pool        *engine.Pool
 	manifestKey string
 	statePath   string
+	streamCache *v1.ChunkCache
+
+	manifestCacheMu    stdsync.Mutex
+	cachedManifest     *Manifest
+	cachedManifestETag string
+	cachedHasRemote    bool
+	cachedManifestAt   time.Time
 }
 
 // NewProvider instantiates the storage backend configured by STORAGE_PROVIDER.
@@ -76,11 +84,15 @@ func NewProvider(ctx context.Context, cfg *config.Config) (providers.Provider, e
 	}
 }
 
-// NewSyncer creates a Syncer wired to a storage provider and reusable worker pool.
+// NewSyncer creates a Syncer wired to a storage provider, worker pool, and optional bounded streaming cache.
 func NewSyncer(cfg *config.Config, provider providers.Provider, vaultKey []byte, pool *engine.Pool) *Syncer {
 	manifestKey := cfg.VaultManifestKey
 	if manifestKey == "" {
 		manifestKey = "manifest.zkv"
+	}
+	var streamCache *v1.ChunkCache
+	if cfg.StreamCacheMB > 0 {
+		streamCache = v1.NewChunkCache(int64(cfg.StreamCacheMB) << 20)
 	}
 	return &Syncer{
 		cfg:         cfg,
@@ -89,7 +101,19 @@ func NewSyncer(cfg *config.Config, provider providers.Provider, vaultKey []byte,
 		pool:        pool,
 		manifestKey: manifestKey,
 		statePath:   filepath.Join(cfg.VaultStoragePath, "sync-state.json"),
+		streamCache: streamCache,
 	}
+}
+
+// PurgeCaches zeroizes all cached plaintext chunks, unwrapped file keys, and manifest snapshots in memory.
+func (s *Syncer) PurgeCaches() {
+	if s == nil {
+		return
+	}
+	if s.streamCache != nil {
+		s.streamCache.Purge()
+	}
+	s.invalidateManifestCache()
 }
 
 // Sync performs a 3-way bidirectional merge between localDir, local sync-state.json, and remote manifest.zkv.

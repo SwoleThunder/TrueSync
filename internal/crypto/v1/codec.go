@@ -103,7 +103,6 @@ func EncryptChunk(suite uint8, key []byte, nonce []byte, plaintext []byte, aad [
 
 	case CipherDual:
 		// Dual encryption: AES-256-GCM then XChaCha20-Poly1305
-		// For simplicity in v1, we derive two subkeys from the same source
 		h := hkdf.New(sha256.New, key, nil, []byte("dual-cipher-split"))
 		key1 := make([]byte, 32)
 		key2 := make([]byte, 32)
@@ -117,7 +116,6 @@ func EncryptChunk(suite uint8, key []byte, nonce []byte, plaintext []byte, aad [
 
 		// Second layer: XChaCha20-Poly1305
 		xchacha, _ := chacha20poly1305.NewX(key2)
-		// We need a 24-byte nonce for XChaCha20. We'll derive it.
 		xnonce := make([]byte, 24)
 		h2 := hkdf.New(sha256.New, key, nonce, []byte("xchacha-nonce"))
 		io.ReadFull(h2, xnonce)
@@ -129,7 +127,7 @@ func EncryptChunk(suite uint8, key []byte, nonce []byte, plaintext []byte, aad [
 	}
 }
 
-// DecryptChunk decrypts a single ciphertext chunk using the selected cipher suite.
+// DecryptChunk decrypts a single ciphertext chunk into a newly allocated plaintext slice.
 func DecryptChunk(suite uint8, key []byte, nonce []byte, ciphertext []byte, aad []byte) ([]byte, error) {
 	switch suite {
 	case CipherAESGCM:
@@ -165,6 +163,47 @@ func DecryptChunk(suite uint8, key []byte, nonce []byte, ciphertext []byte, aad 
 		block, _ := aes.NewCipher(key1)
 		aesgcm, _ := cipher.NewGCM(block)
 		return aesgcm.Open(nil, nonce, mid, aad)
+
+	default:
+		return nil, fmt.Errorf("unsupported cipher suite: 0x%02x", suite)
+	}
+}
+
+// DecryptChunkInPlace decrypts ciphertext directly into ciphertext[:0] to avoid allocating a second multi-MB buffer.
+// Callers must not use ciphertext after calling this function.
+func DecryptChunkInPlace(suite uint8, key []byte, nonce []byte, ciphertext []byte, aad []byte) ([]byte, error) {
+	switch suite {
+	case CipherAESGCM:
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		aesgcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return nil, err
+		}
+		return aesgcm.Open(ciphertext[:0], nonce, ciphertext, aad)
+
+	case CipherDual:
+		h := hkdf.New(sha256.New, key, nil, []byte("dual-cipher-split"))
+		key1 := make([]byte, 32)
+		key2 := make([]byte, 32)
+		io.ReadFull(h, key1)
+		io.ReadFull(h, key2)
+
+		xchacha, _ := chacha20poly1305.NewX(key2)
+		xnonce := make([]byte, 24)
+		h2 := hkdf.New(sha256.New, key, nonce, []byte("xchacha-nonce"))
+		io.ReadFull(h2, xnonce)
+
+		mid, err := xchacha.Open(ciphertext[:0], xnonce, ciphertext, aad)
+		if err != nil {
+			return nil, fmt.Errorf("xchacha layer failed: %v", err)
+		}
+
+		block, _ := aes.NewCipher(key1)
+		aesgcm, _ := cipher.NewGCM(block)
+		return aesgcm.Open(mid[:0], nonce, mid, aad)
 
 	default:
 		return nil, fmt.Errorf("unsupported cipher suite: 0x%02x", suite)

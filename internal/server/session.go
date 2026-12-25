@@ -1,20 +1,20 @@
 package server
 
 import (
-	_ "embed"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
-	"golang.org/x/net/webdav"
 	"github.com/zkvault/vault/internal/config"
 	"github.com/zkvault/vault/internal/crypto"
 	"github.com/zkvault/vault/internal/engine"
 	"github.com/zkvault/vault/internal/providers"
 	truesync "github.com/zkvault/vault/internal/sync"
+	"golang.org/x/net/webdav"
 )
 
 //go:embed ui/session.js
@@ -38,24 +38,33 @@ func (s *Server) activateVaultKey(vaultKey []byte) {
 	dav := s.buildWebDAV(syncer)
 
 	s.sessionMu.Lock()
+	oldSyncer := s.syncer
 	clear(s.vaultKey)
 	s.vaultKey = keyCopy
 	s.syncer = syncer
 	s.dav = dav
 	s.lastActivity.Store(time.Now().Unix())
 	s.sessionMu.Unlock()
+
+	if oldSyncer != nil {
+		oldSyncer.PurgeCaches()
+	}
 }
 
-// Lock wipes the active vault key from server session state and closes vault access until unlocked again.
+// Lock wipes the active vault key and cached plaintext chunks from server memory until unlocked again.
 func (s *Server) Lock() {
 	s.sessionMu.Lock()
-	wasUnlocked := s.syncer != nil
+	oldSyncer := s.syncer
+	wasUnlocked := oldSyncer != nil
 	clear(s.vaultKey)
 	s.vaultKey = nil
 	s.syncer = nil
 	s.dav = nil
 	s.sessionMu.Unlock()
 
+	if oldSyncer != nil {
+		oldSyncer.PurgeCaches()
+	}
 	if wasUnlocked {
 		slog.Info("Vault session locked and key material cleared from session")
 	}
@@ -203,6 +212,7 @@ func (s *Server) handleSessionUnlock(w http.ResponseWriter, r *http.Request) {
 
 	// Verify key decrypts the existing remote manifest before activating the session.
 	probeSyncer := truesync.NewSyncer(s.cfg, s.provider, append([]byte(nil), vaultKey...), s.pool)
+	defer probeSyncer.PurgeCaches()
 	if _, err := probeSyncer.ManifestSnapshot(r.Context()); err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Key does not match this vault's encrypted manifest"})
 		return
@@ -326,6 +336,7 @@ func (s *Server) handleSessionSetup(w http.ResponseWriter, r *http.Request) {
 	// If importing into an existing vault, verify the key decrypts manifest.zkv before saving vault.key.
 	if hasManifest {
 		probe := truesync.NewSyncer(s.cfg, s.provider, append([]byte(nil), vaultKey...), s.pool)
+		defer probe.PurgeCaches()
 		if _, err := probe.ManifestSnapshot(r.Context()); err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Recovery code does not match the existing encrypted vault"})
 			return

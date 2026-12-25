@@ -18,8 +18,7 @@ import (
 )
 
 func main() {
-	// Prevent WebKitGTK 2.42+ DMABuf/EGL aborts on hybrid Intel/NVIDIA Linux GPUs when mounting <video>,
-	// while still honoring an explicit user override in the environment.
+	// Keep DMABuf disabled by default on hybrid Intel/NVIDIA Linux GPUs unless explicitly overridden.
 	if _, exists := os.LookupEnv("WEBKIT_DISABLE_DMABUF_RENDERER"); !exists {
 		_ = os.Setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
 	}
@@ -63,20 +62,20 @@ func main() {
 	}
 }
 
-// resolveDesktopGPUPolicy defaults to WebviewGpuPolicyNever so transitioning from <img> to <video>
-// never triggers a mid-session EGL compositor switch crash on Linux WebKitGTK.
+// resolveDesktopGPUPolicy defaults to OnDemand so WebKitGTK accelerates video frames without
+// forcing software CPU rendering (override via DESKTOP_GPU_POLICY=never|ondemand|always).
 func resolveDesktopGPUPolicy() linux.WebviewGpuPolicy {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("DESKTOP_GPU_POLICY"))) {
 	case "always":
 		return linux.WebviewGpuPolicyAlways
-	case "ondemand":
-		return linux.WebviewGpuPolicyOnDemand
-	default:
+	case "never":
 		return linux.WebviewGpuPolicyNever
+	default:
+		return linux.WebviewGpuPolicyOnDemand
 	}
 }
 
-// desktopBootstrapHandler hands the Wails WebView directly over to the local loopback HTTP server
+// desktopBootstrapHandler hands the Wails WebView directly over to the target HTTP server
 // so multipart uploads, Range 206 video streaming, and WebDAV run natively without URI-scheme limits.
 func desktopBootstrapHandler(title, targetURL string) http.Handler {
 	page := []byte(fmt.Sprintf(`<!DOCTYPE html>

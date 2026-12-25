@@ -24,7 +24,7 @@ import (
 	truesync "github.com/zkvault/vault/internal/sync"
 )
 
-// desktopRuntime manages the embedded TrueSync HTTP/WebDAV server and crypto worker pool.
+// desktopRuntime manages either a remote TrueSync URL or an embedded local loopback server.
 type desktopRuntime struct {
 	cfg        *config.Config
 	envSource  string
@@ -59,11 +59,24 @@ func loadDesktopEnv() string {
 	return "(environment defaults)"
 }
 
-// startDesktopRuntime initializes storage, optional key auto-unlock, and the local loopback listener.
+// startDesktopRuntime attaches to TRUESYNC_REMOTE_URL if configured, or boots an embedded loopback server.
 func startDesktopRuntime() (*desktopRuntime, error) {
 	envSource := loadDesktopEnv()
 	cfg := config.LoadConfig()
 	cli.SetupLogging(cfg)
+
+	// Allow attaching Wails directly to an already-running Docker/systemd TrueSync server to avoid duplicate engines.
+	if remoteURL := strings.TrimSpace(os.Getenv("TRUESYNC_REMOTE_URL")); remoteURL != "" {
+		if !strings.HasSuffix(remoteURL, "/") {
+			remoteURL += "/"
+		}
+		slog.Info("TrueSync Desktop attaching to configured remote server", "url", remoteURL, "env", envSource)
+		return &desktopRuntime{
+			cfg:       cfg,
+			envSource: envSource,
+			listenURL: remoteURL,
+		}, nil
+	}
 
 	// When launched outside a repo with no explicit storage overrides, keep desktop state inside XDG data dir.
 	if os.Getenv("VAULT_STORAGE_PATH") == "" && !fileOrDirExists("./storage") {

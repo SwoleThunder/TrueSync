@@ -19,12 +19,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/net/webdav"
 	"github.com/zkvault/vault/internal/benchmark"
 	"github.com/zkvault/vault/internal/config"
 	"github.com/zkvault/vault/internal/engine"
 	"github.com/zkvault/vault/internal/providers"
 	truesync "github.com/zkvault/vault/internal/sync"
+	"golang.org/x/net/webdav"
 )
 
 //go:embed ui/index.html
@@ -84,6 +84,7 @@ func newBaseServer(cfg *config.Config) *Server {
 	s.registerKeyRoutes(mux)
 	s.registerAnalyticsRoutes(mux)
 	s.registerProviderRoutes(mux)
+	s.registerMetadataRoutes(mux)
 	mux.Handle("/api/file", vaultRoute(s.handleDelete))
 	mux.Handle("/", s.authMiddleware(http.HandlerFunc(s.handleUI)))
 
@@ -186,7 +187,12 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	html := bytes.Replace(uiIndexHTML, []byte("</body>"), []byte("  <script src=\"/assets/settings.js\"></script>\n  <script src=\"/assets/explorer.js\"></script>\n</body>"), 1)
+	html := bytes.Replace(
+		uiIndexHTML,
+		[]byte("</body>"),
+		[]byte("  <script src=\"/assets/settings.js\"></script>\n  <script src=\"/assets/explorer.js\"></script>\n  <script src=\"/assets/metadata.js\"></script>\n</body>"),
+		1,
+	)
 	_, _ = w.Write(html)
 }
 

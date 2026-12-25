@@ -24,6 +24,8 @@ type Config struct {
 	ChunkSizeLarge        uint32
 	LargeFileThreshold    uint64
 	StreamReadaheadChunks int
+	StreamCacheMB         int
+	ManifestCacheTTLMS    int
 	VaultStoragePath      string
 	VaultTempPath         string
 	VaultSyncPath         string
@@ -66,6 +68,8 @@ func LoadConfig() *Config {
 		ChunkSizeLarge:        uint32(getEnvInt("CHUNK_SIZE_LARGE", 16777216)),
 		LargeFileThreshold:    uint64(getEnvInt64("LARGE_FILE_THRESHOLD", 104857600)),
 		StreamReadaheadChunks: getEnvInt("STREAM_READAHEAD_CHUNKS", 2),
+		StreamCacheMB:         getEnvInt("STREAM_CACHE_MB", 128),
+		ManifestCacheTTLMS:    getEnvInt("MANIFEST_CACHE_TTL_MS", 1500),
 		VaultStoragePath:      getEnv("VAULT_STORAGE_PATH", "./storage/vault"),
 		VaultTempPath:         getEnv("VAULT_TEMP_PATH", "./storage/temp"),
 		VaultSyncPath:         getEnv("VAULT_SYNC_PATH", "./sync"),

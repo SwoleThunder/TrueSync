@@ -68,9 +68,9 @@ func ensureParentDirs(m *Manifest, relPath string, ts time.Time) {
 	}
 }
 
-// ManifestSnapshot fetches and decrypts the remote manifest, returning an empty one if not initialized.
+// ManifestSnapshot returns the current remote manifest, reusing the cached copy if the remote ETag is unchanged.
 func (s *Syncer) ManifestSnapshot(ctx context.Context) (*Manifest, error) {
-	manifest, _, err := s.loadRemoteManifest(ctx)
+	manifest, _, err := s.loadRemoteManifestCachedByETag(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -83,27 +83,16 @@ func (s *Syncer) StatEntry(ctx context.Context, relPath string) (FileEntry, erro
 	if err != nil {
 		return FileEntry{}, err
 	}
-	manifest, hasRemote, err := s.loadRemoteManifest(ctx)
-	if err != nil {
-		return FileEntry{}, err
-	}
-	if !hasRemote {
-		return FileEntry{}, os.ErrNotExist
-	}
-	entry, ok := manifest.Files[cleanPath]
-	if !ok {
-		return FileEntry{}, os.ErrNotExist
-	}
-	return entry, nil
+	return s.statEntryFast(ctx, cleanPath)
 }
 
 // OpenRangeReader opens a seekable, chunk-on-demand ZKV1 reader backed by provider.GetRange()
-// with configurable background read-ahead for high-bitrate streaming.
+// and the shared bounded ChunkCache with lazy sequential read-ahead for high-bitrate streaming.
 func (s *Syncer) OpenRangeReader(ctx context.Context, entry FileEntry) (*v1.RangeReader, error) {
 	fetcher := func(fetchCtx context.Context, start, end int64) (io.ReadCloser, error) {
 		return s.provider.GetRange(fetchCtx, entry.ObjectKey, start, end)
 	}
-	rr, err := v1.OpenRangeReader(ctx, s.vaultKey, fetcher)
+	rr, err := v1.OpenRangeReaderWithCache(ctx, s.vaultKey, entry.ObjectKey, s.streamCache, fetcher)
 	if err != nil {
 		return nil, err
 	}
@@ -321,6 +310,9 @@ func (s *Syncer) CommitUploadedEntry(ctx context.Context, relPath string, entry 
 	refs := collectReferencedKeys(manifest, s.manifestKey)
 	for _, oldKey := range prunedKeys {
 		if !refs[oldKey] {
+			if s.streamCache != nil {
+				s.streamCache.EvictObject(oldKey)
+			}
 			if err := s.provider.Delete(ctx, oldKey); err != nil {
 				slog.Warn("Failed to remove pruned remote object", "objectKey", oldKey, "error", err)
 			}
@@ -483,6 +475,9 @@ func (s *Syncer) RenamePath(ctx context.Context, oldPath, newPath string) error 
 	refs := collectReferencedKeys(manifest, s.manifestKey)
 	for _, key := range obsoleteKeys {
 		if !refs[key] {
+			if s.streamCache != nil {
+				s.streamCache.EvictObject(key)
+			}
 			if err := s.provider.Delete(ctx, key); err != nil {
 				slog.Warn("Failed to clean overwritten object after rename", "objectKey", key, "error", err)
 			}
@@ -627,7 +622,12 @@ func (s *Syncer) CopyPath(ctx context.Context, srcPath, dstPath string) error {
 	refs := collectReferencedKeys(manifest, s.manifestKey)
 	for _, k := range obsoleteKeys {
 		if !refs[k] {
-			_ = s.provider.Delete(ctx, k)
+			if s.streamCache != nil {
+				s.streamCache.EvictObject(k)
+			}
+			if err := s.provider.Delete(ctx, k); err != nil {
+				slog.Warn("Failed to clean overwritten object after copy", "objectKey", k, "error", err)
+			}
 		}
 	}
 

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -24,11 +26,24 @@ func NewS3Provider(ctx context.Context, endpoint, bucket, region, accessKey, sec
 		return nil, fmt.Errorf("S3_ENDPOINT and S3_BUCKET must be configured")
 	}
 
-	client, err := minio.New(endpoint, &minio.Options{
+	opts := &minio.Options{
 		Creds:  credentials.NewStaticV4(accessKey, secretKey, ""),
 		Secure: useSSL,
 		Region: region,
-	})
+	}
+	if tr, err := minio.DefaultTransport(useSSL); err == nil {
+		// Keep a warm pool of persistent connections with large buffers for rapid video Range requests.
+		tr.MaxIdleConns = 100
+		tr.MaxIdleConnsPerHost = 32
+		tr.MaxConnsPerHost = 64
+		tr.IdleConnTimeout = 90 * time.Second
+		tr.ReadBufferSize = 256 * 1024
+		tr.WriteBufferSize = 256 * 1024
+		tr.DisableCompression = true
+		opts.Transport = tr
+	}
+
+	client, err := minio.New(endpoint, opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create S3 client: %w", err)
 	}
@@ -91,7 +106,7 @@ func (p *S3Provider) PutIfMatch(ctx context.Context, key string, reader io.Reade
 func (p *S3Provider) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	obj, err := p.client.GetObject(ctx, p.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, err
+		return nil, wrapS3NotFound(err)
 	}
 	return obj, nil
 }
@@ -104,7 +119,7 @@ func (p *S3Provider) GetRange(ctx context.Context, key string, start, end int64)
 	}
 	obj, err := p.client.GetObject(ctx, p.bucket, key, opts)
 	if err != nil {
-		return nil, err
+		return nil, wrapS3NotFound(err)
 	}
 	return obj, nil
 }
@@ -134,11 +149,26 @@ func (p *S3Provider) Delete(ctx context.Context, key string) error {
 func (p *S3Provider) Stat(ctx context.Context, key string) (providers.ObjectInfo, error) {
 	info, err := p.client.StatObject(ctx, p.bucket, key, minio.StatObjectOptions{})
 	if err != nil {
-		return providers.ObjectInfo{}, err
+		return providers.ObjectInfo{}, wrapS3NotFound(err)
 	}
 	return providers.ObjectInfo{
 		Key:  info.Key,
 		Size: info.Size,
 		ETag: strings.Trim(info.ETag, `"`),
 	}, nil
+}
+
+// wrapS3NotFound normalizes S3 404/NoSuchKey responses to os.ErrNotExist for O(1) existence checks.
+func wrapS3NotFound(err error) error {
+	if err == nil {
+		return nil
+	}
+	errResp := minio.ToErrorResponse(err)
+	if errResp.StatusCode == http.StatusNotFound ||
+		errResp.Code == "NoSuchKey" ||
+		errResp.Code == "NoSuchObject" ||
+		errResp.Code == "NotFound" {
+		return fmt.Errorf("%w: %v", os.ErrNotExist, err)
+	}
+	return err
 }

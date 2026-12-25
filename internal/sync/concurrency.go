@@ -34,15 +34,33 @@ func generateCommitID() string {
 	return host + "-" + hex.EncodeToString(b[:])
 }
 
-// RemoteManifestETag returns the remote manifest's current ETag via a lightweight HEAD/Stat call.
+func (s *Syncer) updateManifestCache(m *Manifest, etag string, hasRemote bool) {
+	s.manifestCacheMu.Lock()
+	if hasRemote && m != nil {
+		s.cachedManifest = m.Clone()
+		s.cachedManifestETag = etag
+		s.cachedHasRemote = true
+		s.cachedManifestAt = time.Now()
+	} else {
+		s.cachedManifest = nil
+		s.cachedManifestETag = ""
+		s.cachedHasRemote = false
+		s.cachedManifestAt = time.Time{}
+	}
+	s.manifestCacheMu.Unlock()
+}
+
+func (s *Syncer) invalidateManifestCache() {
+	s.manifestCacheMu.Lock()
+	s.cachedManifest = nil
+	s.cachedManifestETag = ""
+	s.cachedHasRemote = false
+	s.cachedManifestAt = time.Time{}
+	s.manifestCacheMu.Unlock()
+}
+
+// RemoteManifestETag returns the remote manifest's current ETag via a single O(1) HEAD/Stat call.
 func (s *Syncer) RemoteManifestETag(ctx context.Context) (string, bool, error) {
-	exists, err := s.remoteObjectExists(ctx, s.manifestKey)
-	if err != nil {
-		return "", false, err
-	}
-	if !exists {
-		return "", false, nil
-	}
 	info, err := s.provider.Stat(ctx, s.manifestKey)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -53,17 +71,9 @@ func (s *Syncer) RemoteManifestETag(ctx context.Context) (string, bool, error) {
 	return info.ETag, true, nil
 }
 
-// loadRemoteManifestWithETag captures the remote ETag before reading ciphertext so PutIfMatch
+// loadRemoteManifestWithETag captures the remote ETag via O(1) Stat before reading ciphertext so PutIfMatch
 // can never overwrite a newer revision written between Stat and Get.
 func (s *Syncer) loadRemoteManifestWithETag(ctx context.Context) (*Manifest, string, bool, error) {
-	exists, err := s.remoteObjectExists(ctx, s.manifestKey)
-	if err != nil {
-		return nil, "", false, err
-	}
-	if !exists {
-		return NewManifest(), "", false, nil
-	}
-
 	info, err := s.provider.Stat(ctx, s.manifestKey)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -83,6 +93,9 @@ func (s *Syncer) loadRemoteManifestWithETag(ctx context.Context) (*Manifest, str
 
 	ciphertext, err := io.ReadAll(rc)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return NewManifest(), "", false, nil
+		}
 		return nil, "", false, err
 	}
 
@@ -93,6 +106,82 @@ func (s *Syncer) loadRemoteManifestWithETag(ctx context.Context) (*Manifest, str
 	return manifest, info.ETag, true, nil
 }
 
+// loadRemoteManifestCachedByETag reuses the cached manifest when a lightweight HEAD/Stat ETag matches.
+func (s *Syncer) loadRemoteManifestCachedByETag(ctx context.Context) (*Manifest, bool, error) {
+	info, err := s.provider.Stat(ctx, s.manifestKey)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.invalidateManifestCache()
+			return NewManifest(), false, nil
+		}
+		return nil, false, err
+	}
+
+	s.manifestCacheMu.Lock()
+	if s.cachedManifest != nil && s.cachedHasRemote && info.ETag != "" && s.cachedManifestETag == info.ETag {
+		s.cachedManifestAt = time.Now()
+		snap := s.cachedManifest.Clone()
+		s.manifestCacheMu.Unlock()
+		return snap, true, nil
+	}
+	s.manifestCacheMu.Unlock()
+
+	rc, err := s.provider.Get(ctx, s.manifestKey)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.invalidateManifestCache()
+			return NewManifest(), false, nil
+		}
+		return nil, false, err
+	}
+	defer rc.Close()
+
+	ciphertext, err := io.ReadAll(rc)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.invalidateManifestCache()
+			return NewManifest(), false, nil
+		}
+		return nil, false, err
+	}
+
+	manifest, err := DecryptManifest(ctx, s.vaultKey, ciphertext, s.pool)
+	if err != nil {
+		return nil, false, err
+	}
+	s.updateManifestCache(manifest, info.ETag, true)
+	return manifest.Clone(), true, nil
+}
+
+// statEntryFast resolves a FileEntry from RAM within ManifestCacheTTLMS (0 S3 calls during rapid video Range bursts)
+// and falls back to an ETag-validated lookup on cache miss or expiry.
+func (s *Syncer) statEntryFast(ctx context.Context, cleanPath string) (FileEntry, error) {
+	ttl := time.Duration(s.cfg.ManifestCacheTTLMS) * time.Millisecond
+	if ttl > 0 {
+		s.manifestCacheMu.Lock()
+		if s.cachedManifest != nil && s.cachedHasRemote && time.Since(s.cachedManifestAt) < ttl {
+			if entry, ok := s.cachedManifest.Files[cleanPath]; ok {
+				s.manifestCacheMu.Unlock()
+				return entry, nil
+			}
+		}
+		s.manifestCacheMu.Unlock()
+	}
+
+	manifest, hasRemote, err := s.loadRemoteManifestCachedByETag(ctx)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	if !hasRemote {
+		return FileEntry{}, os.ErrNotExist
+	}
+	entry, ok := manifest.Files[cleanPath]
+	if !ok {
+		return FileEntry{}, os.ErrNotExist
+	}
+	return entry, nil
+}
+
 // loadRemoteManifestRaw fetches and decrypts manifest.zkv without altering snapshot state.
 func (s *Syncer) loadRemoteManifestRaw(ctx context.Context) (*Manifest, bool, error) {
 	m, _, hasRemote, err := s.loadRemoteManifestWithETag(ctx)
@@ -101,9 +190,12 @@ func (s *Syncer) loadRemoteManifestRaw(ctx context.Context) (*Manifest, bool, er
 
 // loadRemoteManifest loads manifest.zkv and records its snapshot baseline for optimistic merging.
 func (s *Syncer) loadRemoteManifest(ctx context.Context) (*Manifest, bool, error) {
-	m, hasRemote, err := s.loadRemoteManifestRaw(ctx)
+	m, etag, hasRemote, err := s.loadRemoteManifestWithETag(ctx)
 	if err != nil {
 		return nil, false, err
+	}
+	if hasRemote {
+		s.updateManifestCache(m, etag, true)
 	}
 	m.baseSnap = m.Clone()
 	return m, hasRemote, nil
@@ -172,10 +264,11 @@ func (s *Syncer) saveRemoteManifest(ctx context.Context, local *Manifest) error 
 			if hasLatest {
 				expectedETag = remoteETag
 			}
-			_, err := casPutter.PutIfMatch(ctx, s.manifestKey, bytes.NewReader(ciphertext), int64(len(ciphertext)), expectedETag)
+			newETag, err := casPutter.PutIfMatch(ctx, s.manifestKey, bytes.NewReader(ciphertext), int64(len(ciphertext)), expectedETag)
 			if err == nil {
 				*local = *candidate.Clone()
 				local.baseSnap = candidate.Clone()
+				s.updateManifestCache(candidate, newETag, true)
 				return nil
 			}
 			if errors.Is(err, providers.ErrPreconditionFailed) {
@@ -201,10 +294,11 @@ func (s *Syncer) saveRemoteManifest(ctx context.Context, local *Manifest) error 
 			return err
 		}
 
-		verify, ok, err := s.loadRemoteManifestRaw(ctx)
+		verify, verifyETag, ok, err := s.loadRemoteManifestWithETag(ctx)
 		if err == nil && ok && verify.WriterID == commitID && verify.Revision == nextRev {
 			*local = *candidate.Clone()
 			local.baseSnap = candidate.Clone()
+			s.updateManifestCache(candidate, verifyETag, true)
 			return nil
 		}
 
@@ -278,13 +372,10 @@ func MergeManifests(base, local, remote *Manifest) *Manifest {
 				out.Files[p] = l
 			}
 		case inL && !inR:
-			// Edit/create wins over concurrent delete.
 			out.Files[p] = l
 		case !inL && inR:
-			// Edit/create wins over concurrent delete.
 			out.Files[p] = r
 		default:
-			// Both writers modified the same path: keep newer entry live, archive the other into Versions.
 			if fileEntryEqual(l, r) {
 				out.Files[p] = l
 			} else if l.SyncedAt.After(r.SyncedAt) {
