@@ -14,6 +14,9 @@ import (
 //go:embed ui/settings.js
 var uiSettingsJS []byte
 
+//go:embed ui/explorer.js
+var uiExplorerJS []byte
+
 const analyticsWindowSec = 60
 
 type secondBucket struct {
@@ -348,6 +351,10 @@ func (s *Server) registerAnalyticsRoutes(mux *http.ServeMux) {
 	mux.Handle("/assets/settings.js", s.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		_, _ = w.Write(uiSettingsJS)
+	})))
+	mux.Handle("/assets/explorer.js", s.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		_, _ = w.Write(uiExplorerJS)
 	})))
 }
 

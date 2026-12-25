@@ -186,7 +186,7 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	html := bytes.Replace(uiIndexHTML, []byte("</body>"), []byte("  <script src=\"/assets/settings.js\"></script>\n</body>"), 1)
+	html := bytes.Replace(uiIndexHTML, []byte("</body>"), []byte("  <script src=\"/assets/settings.js\"></script>\n  <script src=\"/assets/explorer.js\"></script>\n</body>"), 1)
 	_, _ = w.Write(html)
 }
 

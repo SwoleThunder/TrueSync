@@ -29,6 +29,47 @@
     const style = document.createElement('style');
     style.id = 'ts-settings-styles';
     style.textContent = `
+      /* Ensure WebKitGTK 4.1 renders native controls, scrollbars, and dropdowns in matching dark/light theme */
+      :root { color-scheme: dark; }
+      [data-theme="light"] { color-scheme: light; }
+
+      select.field-select,
+      input.field-input,
+      .ts-input,
+      #settingsView select,
+      #settingsView input[type="text"],
+      #settingsView input[type="password"],
+      #settingsView input[type="number"] {
+        background-color: var(--bg) !important;
+        color: var(--text) !important;
+        border: 1px solid var(--border) !important;
+      }
+      select.field-select,
+      #settingsView select {
+        -webkit-appearance: none;
+        appearance: none;
+        padding: 0 28px 0 10px !important;
+        height: 32px;
+        border-radius: 4px;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238b95a5' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 9px center;
+        cursor: pointer;
+      }
+      select.field-select:focus,
+      input.field-input:focus,
+      .ts-input:focus,
+      #settingsView select:focus,
+      #settingsView input:focus {
+        border-color: var(--accent) !important;
+        outline: none;
+      }
+      select.field-select option,
+      #settingsView select option {
+        background-color: var(--surface);
+        color: var(--text);
+      }
+
       .ts-set-sidebar { display: none; flex-direction: column; height: 100%; }
       aside.ts-in-settings > .nav-section,
       aside.ts-in-settings > .tree-wrap,
@@ -138,14 +179,10 @@
         height: 32px;
         padding: 0 10px;
         border-radius: 4px;
-        border: 1px solid var(--border);
-        background: var(--bg);
-        color: var(--text);
         font-size: 13px;
         font-family: inherit;
         outline: none;
       }
-      .ts-input:focus { border-color: var(--accent); }
       .ts-badge {
         display: inline-flex;
         align-items: center;
@@ -247,8 +284,32 @@
     const inner = document.querySelector('#settingsView .settings-inner');
     if (!inner || $('tsPanelGeneral')) return;
 
+    // Classify existing cards by ID / heading text so script load order never mixes tabs.
     const existingCards = Array.from(inner.querySelectorAll(':scope > .settings-card'));
-    // Card 0: Interface & Uploads, Card 1: CLI Diagnostics, Card 2: Maintenance, Card 3: WebDAV
+    let cardInterface = null;
+    let cardWebDAV = null;
+    let cardSessionSec = null;
+    let cardDiag = null;
+    let cardMaint = null;
+    const extras = [];
+
+    existingCards.forEach(card => {
+      const head = (card.querySelector('.settings-head')?.textContent || '').toLowerCase();
+      if (card.id === 'sessionSecurityCard' || head.includes('session')) {
+        cardSessionSec = card;
+      } else if (head.includes('interface') || head.includes('upload')) {
+        cardInterface = card;
+      } else if (head.includes('webdav')) {
+        cardWebDAV = card;
+      } else if (head.includes('diagnostic') || head.includes('cli engine')) {
+        cardDiag = card;
+      } else if (head.includes('maintenance') || head.includes('doctor')) {
+        cardMaint = card;
+      } else {
+        extras.push(card);
+      }
+    });
+
     const panelGeneral = document.createElement('div');
     panelGeneral.id = 'tsPanelGeneral';
     panelGeneral.className = 'ts-set-panel active';
@@ -269,8 +330,9 @@
     panelAnalytics.id = 'tsPanelAnalytics';
     panelAnalytics.className = 'ts-set-panel';
 
-    if (existingCards[0]) panelGeneral.appendChild(existingCards[0]);
-    if (existingCards[3]) panelGeneral.appendChild(existingCards[3]);
+    if (cardInterface) panelGeneral.appendChild(cardInterface);
+    if (cardWebDAV) panelGeneral.appendChild(cardWebDAV);
+    extras.forEach(c => panelGeneral.appendChild(c));
 
     // Providers panel markup
     panelProviders.innerHTML = `
@@ -334,7 +396,7 @@
       </div>
     `;
 
-    // Security panel markup
+    // Security panel markup (Session & Keyfile Security card goes first)
     panelSecurity.innerHTML = `
       <div class="settings-card">
         <div class="settings-head">Vault Key &amp; Cryptography</div>
@@ -393,6 +455,7 @@
         </div>
       </div>
     `;
+    if (cardSessionSec) panelSecurity.insertBefore(cardSessionSec, panelSecurity.firstChild);
 
     // Devices panel markup
     panelDevices.innerHTML = `
@@ -458,7 +521,7 @@
       </div>
     `;
 
-    // Analytics panel markup (live telemetry + existing Diagnostics & Maintenance cards)
+    // Analytics panel markup (live telemetry + Diagnostics & Maintenance cards)
     panelAnalytics.innerHTML = `
       <div class="settings-card">
         <div class="settings-head" style="display:flex; justify-content:space-between; align-items:center;">
@@ -513,8 +576,8 @@
       </div>
     `;
 
-    if (existingCards[1]) panelAnalytics.appendChild(existingCards[1]);
-    if (existingCards[2]) panelAnalytics.appendChild(existingCards[2]);
+    if (cardDiag) panelAnalytics.appendChild(cardDiag);
+    if (cardMaint) panelAnalytics.appendChild(cardMaint);
 
     inner.innerHTML = '';
     inner.appendChild(panelGeneral);
@@ -526,8 +589,17 @@
     bindPanelEvents();
   }
 
+  function adoptLateSessionCard() {
+    const secPanel = $('tsPanelSecurity');
+    const secCard = $('sessionSecurityCard');
+    if (secPanel && secCard && secCard.parentElement !== secPanel) {
+      secPanel.insertBefore(secCard, secPanel.firstChild);
+    }
+  }
+
   function enterSettings() {
     inSettings = true;
+    adoptLateSessionCard();
     document.querySelector('aside')?.classList.add('ts-in-settings');
     switchSettingsTab(activeTab);
   }
@@ -542,6 +614,7 @@
 
   function switchSettingsTab(tab) {
     activeTab = tab || 'general';
+    adoptLateSessionCard();
     document.querySelectorAll('.ts-set-nav-item').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.settingsTab === activeTab);
     });
@@ -580,13 +653,20 @@
       const a = data.active || {};
       providerPresets = data.presets || [];
 
+      const isS3 = a.provider === 's3';
+      const endpointLabel = isS3 ? (a.s3Endpoint || '—') : (a.localStoragePath || '—');
+      const bucketLabel = a.s3Bucket ? a.s3Bucket : '—';
+      const regionLabel = a.s3Region ? a.s3Region : 'auto';
+      const bucketRegion = isS3 ? (bucketLabel + ' (' + regionLabel + ')') : 'Local Disk';
+      const tlsLabel = isS3 ? ('SSL=' + (a.s3UseSSL ? 'true' : 'false') + ' · ' + (a.s3AccessKeyMask || '—')) : 'N/A';
+
       $('tsProviderActiveGrid').innerHTML = `
         <div class="kv-key">Backend Type</div><div class="kv-val mono">${esc(a.provider || '—')}</div>
-        <div class="kv-key">Endpoint / Path</div><div class="kv-val mono">${esc(a.provider === 's3' ? (a.s3Endpoint || '—') : (a.localStoragePath || '—'))}</div>
-        <div class="kv-key">Bucket / Region</div><div class="kv-val mono">${esc(a.provider === 's3' ? `${a.s3Bucket || '—'} (${a.s3Region || 'auto'})` : 'Local Disk')}</div>
+        <div class="kv-key">Endpoint / Path</div><div class="kv-val mono">${esc(endpointLabel)}</div>
+        <div class="kv-key">Bucket / Region</div><div class="kv-val mono">${esc(bucketRegion)}</div>
         <div class="kv-key">Atomic Locking</div><div class="kv-val"><span class="ts-badge ${a.supportsCAS ? 'ok' : ''}">${a.supportsCAS ? 'If-Match / ETag CAS Enabled' : 'Optimistic Verify'}</span></div>
         <div class="kv-key">Manifest Key</div><div class="kv-val mono">${esc(a.manifestKey || 'manifest.zkv')}</div>
-        <div class="kv-key">TLS / Access Key</div><div class="kv-val mono">${a.provider === 's3' ? `SSL=${a.s3UseSSL ? 'true' : 'false'} · ${esc(a.s3AccessKeyMask || '—')}` : 'N/A'}</div>
+        <div class="kv-key">TLS / Access Key</div><div class="kv-val mono">${esc(tlsLabel)}</div>
       `;
 
       const sel = $('tsProvPreset');
@@ -601,8 +681,10 @@
     const p = providerPresets.find(x => x.id === id);
     if (!p) return;
     $('tsProvEndpoint').value = p.endpointExample || '';
-    $('tsProvRegion').value = p.regionDefault || '';$('tsProvUseSSL').checked = !!p.useSSLDefault;
-    $('tsProvCustomMsg').className = 'ts-msg';$('tsProvCustomMsg').textContent = p.notes || '';
+    $('tsProvRegion').value = p.regionDefault || '';
+    $('tsProvUseSSL').checked = !!p.useSSLDefault;
+    $('tsProvCustomMsg').className = 'ts-msg';
+    $('tsProvCustomMsg').textContent = p.notes || '';
   }
 
   // --- Key & Security ---
@@ -612,11 +694,14 @@
       if (!res.ok) return;
       const k = await res.json();
       const suite = k.cipherSuite === 2 ? 'Dual-Cipher (AES-256-GCM + XChaCha20-Poly1305)' : 'AES-256-GCM (ZKV1)';
+      const kdfLabel = k.hasKeyfile
+        ? (String(k.kdf || '') + ' · ' + Math.round((k.memoryKiB || 0) / 1024) + ' MiB · t=' + k.time + ' · p=' + k.threads)
+        : '—';
       $('tsKeyInfoGrid').innerHTML = `
         <div class="kv-key">Key Fingerprint</div><div class="kv-val mono">${esc(k.keyFingerprint || '—')}</div>
         <div class="kv-key">Cipher Suite</div><div class="kv-val">${esc(suite)}</div>
         <div class="kv-key">Local Keyfile</div><div class="kv-val mono">${k.hasKeyfile ? esc(k.keyfilePath) : 'Not created'}</div>
-        <div class="kv-key">KDF Parameters</div><div class="kv-val mono">${k.hasKeyfile ? `${esc(k.kdf)} ·${Math.round((k.memoryKiB || 0) / 1024)} MiB · t=${k.time} · p=${k.threads}` : '—'}</div>
+        <div class="kv-key">KDF Parameters</div><div class="kv-val mono">${esc(kdfLabel)}</div>
         <div class="kv-key">Headless Secret File</div><div class="kv-val">${k.hasPassphraseFile ? 'Configured (VAULT_PASSPHRASE_FILE)' : 'Interactive unlock'}</div>
         <div class="kv-key">Personal Pepper</div><div class="kv-val">${k.personalPepperSet ? 'Enabled (HKDF-mixed)' : 'Not set'}</div>
         <div class="kv-key">Keyfile Updated</div><div class="kv-val">${fmtDate(k.updatedAt)}</div>
@@ -665,8 +750,10 @@
       $('tsAnPeakDec').textContent = `Peak: ${Number(a.peakDecryptMBps || 0).toFixed(2)} MB/s`;
       $('tsAnLiveEnc').textContent = `${Number(a.liveEncryptMBps || 0).toFixed(2)} MB/s`;
       $('tsAnPeakEnc').textContent = `Peak: ${Number(a.peakEncryptMBps || 0).toFixed(2)} MB/s`;
-      $('tsAnActiveCnt').textContent = String(a.activeStreamCount || 0);$('tsAnTotals').textContent = `${a.totalStreamsServed || 0} streams · ${a.totalUploadsServed || 0} uploads`;
-      $('tsAnTotalDec').textContent = fmtBytes(a.totalBytesDecrypted || 0);$('tsAnTotalEnc').textContent = `Encrypted: ${fmtBytes(a.totalBytesEncrypted || 0)}`;
+      $('tsAnActiveCnt').textContent = String(a.activeStreamCount || 0);
+      $('tsAnTotals').textContent = `${a.totalStreamsServed || 0} streams · ${a.totalUploadsServed || 0} uploads`;
+      $('tsAnTotalDec').textContent = fmtBytes(a.totalBytesDecrypted || 0);
+      $('tsAnTotalEnc').textContent = `Encrypted: ${fmtBytes(a.totalBytesEncrypted || 0)}`;
 
       renderSparkline(a.history || []);
 
@@ -810,7 +897,8 @@
         `S3_USE_SSL=${$('tsProvUseSSL').checked ? 'true' : 'false'}`
       ].join('\n');
       await navigator.clipboard.writeText(snippet);
-      $('tsProvCustomMsg').className = 'ts-msg ok';$('tsProvCustomMsg').textContent = 'Copied .env block to clipboard.';
+      $('tsProvCustomMsg').className = 'ts-msg ok';
+      $('tsProvCustomMsg').textContent = 'Copied .env block to clipboard.';
     });
 
     $('tsRekeyBtn')?.addEventListener('click', async () => {
@@ -828,7 +916,8 @@
         });
         const r = await res.json();
         if (!res.ok) throw new Error(r.error || 'Rekey failed');
-        $('tsRekeyCurrent').value = '';$('tsRekeyNew').value = '';
+        $('tsRekeyCurrent').value = '';
+        $('tsRekeyNew').value = '';
         msg.className = 'ts-msg ok';
         msg.textContent = `Passphrase updated for ${r.path}.`;
         loadKeyInfo();
@@ -855,7 +944,8 @@
         });
         const r = await res.json();
         if (!res.ok) throw new Error(r.error || 'Rotation failed');
-        $('tsRotatePass').value = '';$('tsRotateRecovery').value = '';
+        $('tsRotatePass').value = '';
+        $('tsRotateRecovery').value = '';
         msg.className = 'ts-msg ok';
         msg.textContent = `Rotation complete (${r.report?.objectsRotated || 0} objects rotated). Save your new Recovery Code immediately:`;
         $('tsRotateCodeOut').textContent = r.recoveryCode;
@@ -899,10 +989,12 @@
 
     $('tsPairCopyUriBtn')?.addEventListener('click', async () => {
       await navigator.clipboard.writeText($('tsPairUriOut').textContent);
-      $('tsPairMsg').className = 'ts-msg ok';$('tsPairMsg').textContent = 'Pairing link copied to clipboard.';
+      $('tsPairMsg').className = 'ts-msg ok';
+      $('tsPairMsg').textContent = 'Pairing link copied to clipboard.';
     });
 
-    $('tsDeviceRefreshBtn')?.addEventListener('click', loadDevices);$('tsDeviceRegisterBtn')?.addEventListener('click', async () => {
+    $('tsDeviceRefreshBtn')?.addEventListener('click', loadDevices);
+    $('tsDeviceRegisterBtn')?.addEventListener('click', async () => {
       await fetch('/api/devices', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -921,23 +1013,32 @@
   }
 
   function init() {
-    injectStyles();
-    buildSidebarNav();
-    organizeSettingsPanels();
+    try {
+      injectStyles();
+      buildSidebarNav();
+      organizeSettingsPanels();
 
-    document.querySelectorAll('.nav-item[data-view]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const v = btn.dataset.view;
-        if (v === 'settings') {
-          enterSettings();
-        } else {
-          lastFilesView = v;
-          inSettings = false;
-          stopAnalyticsPolling();
-          document.querySelector('aside')?.classList.remove('ts-in-settings');
-        }
+      document.querySelectorAll('.nav-item[data-view]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const v = btn.dataset.view;
+          if (v === 'settings') {
+            enterSettings();
+          } else {
+            lastFilesView = v;
+            inSettings = false;
+            stopAnalyticsPolling();
+            document.querySelector('aside')?.classList.remove('ts-in-settings');
+          }
+        });
       });
-    });
+
+      // If already on Settings when script initializes, activate sidebar takeover immediately.
+      if ($('settingsView')?.classList.contains('active')) {
+        enterSettings();
+      }
+    } catch (err) {
+      console.error('TrueSync settings init failed:', err);
+    }
   }
 
   if (document.readyState === 'loading') {

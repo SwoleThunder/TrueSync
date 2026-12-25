@@ -18,6 +18,12 @@ import (
 )
 
 func main() {
+	// Prevent WebKitGTK 2.42+ DMABuf/EGL aborts on hybrid Intel/NVIDIA Linux GPUs when mounting <video>,
+	// while still honoring an explicit user override in the environment.
+	if _, exists := os.LookupEnv("WEBKIT_DISABLE_DMABUF_RENDERER"); !exists {
+		_ = os.Setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+	}
+
 	rt, err := startDesktopRuntime()
 	if err != nil {
 		slog.Error("TrueSync Desktop startup failed", "error", err)
@@ -47,13 +53,26 @@ func main() {
 		},
 		Linux: &linux.Options{
 			ProgramName:      "truesync",
-			WebviewGpuPolicy: linux.WebviewGpuPolicyOnDemand,
+			WebviewGpuPolicy: resolveDesktopGPUPolicy(),
 		},
 	})
 	if err != nil {
 		rt.shutdown(context.Background())
 		slog.Error("TrueSync Desktop window exited with error", "error", err)
 		os.Exit(1)
+	}
+}
+
+// resolveDesktopGPUPolicy defaults to WebviewGpuPolicyNever so transitioning from <img> to <video>
+// never triggers a mid-session EGL compositor switch crash on Linux WebKitGTK.
+func resolveDesktopGPUPolicy() linux.WebviewGpuPolicy {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DESKTOP_GPU_POLICY"))) {
+	case "always":
+		return linux.WebviewGpuPolicyAlways
+	case "ondemand":
+		return linux.WebviewGpuPolicyOnDemand
+	default:
+		return linux.WebviewGpuPolicyNever
 	}
 }
 
