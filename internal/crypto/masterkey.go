@@ -12,10 +12,13 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
-// MasterKey represents the 256-bit vault master key
+// LegacyPepperSalt preserves unlock compatibility for vaults created before per-vault pepper salts.
+const LegacyPepperSalt = "zkvault-pepper-salt"
+
+// MasterKey represents the 256-bit vault master key.
 type MasterKey []byte
 
-// GenerateMasterKey creates a new random 256-bit key
+// GenerateMasterKey creates a new random 256-bit key.
 func GenerateMasterKey() (MasterKey, error) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
@@ -24,7 +27,16 @@ func GenerateMasterKey() (MasterKey, error) {
 	return MasterKey(key), nil
 }
 
-// ToRecoveryCode converts the key to a human-friendly formatted string
+// GeneratePepperSalt creates a random 32-byte per-vault salt for APP_PERSONAL_PEPPER derivation.
+func GeneratePepperSalt() ([]byte, error) {
+	salt := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return nil, fmt.Errorf("failed to generate pepper salt: %w", err)
+	}
+	return salt, nil
+}
+
+// ToRecoveryCode converts the key to a human-friendly formatted string.
 func (m MasterKey) ToRecoveryCode() string {
 	encoded := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(m)
 	var parts []string
@@ -38,7 +50,7 @@ func (m MasterKey) ToRecoveryCode() string {
 	return strings.Join(parts, "-")
 }
 
-// ParseRecoveryCode reconstructs a MasterKey from a string
+// ParseRecoveryCode reconstructs a MasterKey from a string.
 func ParseRecoveryCode(code string) (MasterKey, error) {
 	clean := strings.ReplaceAll(code, "-", "")
 	clean = strings.ToUpper(clean)
@@ -52,23 +64,31 @@ func ParseRecoveryCode(code string) (MasterKey, error) {
 	return MasterKey(key), nil
 }
 
-// DeriveVaultKey mixes the MasterKey with an optional personal pepper
+// DeriveVaultKey mixes the MasterKey with an optional personal pepper using the legacy fixed salt.
 func (m MasterKey) DeriveVaultKey(pepper string) []byte {
+	return m.DeriveVaultKeyWithSalt(pepper, nil)
+}
+
+// DeriveVaultKeyWithSalt mixes the MasterKey with an optional personal pepper using a per-vault salt.
+// When pepperSalt is empty, it falls back to LegacyPepperSalt so pre-migration vaults remain unlockable.
+func (m MasterKey) DeriveVaultKeyWithSalt(pepper string, pepperSalt []byte) []byte {
 	if pepper == "" {
 		// Return an independent copy so clearing the derived key never zeroes MasterKey.
 		return append([]byte(nil), m...)
 	}
 
-	// Use Argon2id to strengthen the pepper before mixing
-	// These parameters are for key derivation from a short pepper, not password hashing
-	salt := []byte("zkvault-pepper-salt")
-	pepperHash := argon2.IDKey([]byte(pepper), salt, 1, 64*1024, 4, 32)
+	salt := pepperSalt
+	if len(salt) == 0 {
+		salt = []byte(LegacyPepperSalt)
+	}
 
-	// Mix via HKDF
+	// Stretch pepper via Argon2id before mixing with the full-entropy 256-bit MasterKey.
+	pepperHash := argon2.IDKey([]byte(pepper), salt, 1, 64*1024, 4, 32)
+	defer clear(pepperHash)
+
 	hkdfSource := hkdf.New(sha256.New, m, pepperHash, []byte("zkvault-master-derivation"))
 	derived := make([]byte, 32)
 	if _, err := io.ReadFull(hkdfSource, derived); err != nil {
-		// This should practically never happen with crypto/rand
 		panic("hkdf derivation failed: " + err.Error())
 	}
 	return derived

@@ -68,26 +68,35 @@ func DecodeHeader(data []byte) (*Header, error) {
 
 // DeriveChunkKeyNonce derives a unique subkey and nonce per chunk index and finality flag.
 func DeriveChunkKeyNonce(fileKey []byte, salt []byte, chunkIndex uint32, isFinal bool) ([]byte, []byte) {
-	info := make([]byte, 5)
+	var info [5]byte
 	binary.BigEndian.PutUint32(info[0:4], chunkIndex)
 	if isFinal {
 		info[4] = 1
-	} else {
-		info[4] = 0
 	}
 
-	h := hkdf.New(sha256.New, fileKey, salt, info)
+	h := hkdf.New(sha256.New, fileKey, salt, info[:])
 
 	subKey := make([]byte, 32)
 	nonce := make([]byte, 12) // Standard 96-bit nonce for AES-GCM and XChaCha20
 
-	io.ReadFull(h, subKey)
-	io.ReadFull(h, nonce)
+	_, _ = io.ReadFull(h, subKey)
+	_, _ = io.ReadFull(h, nonce)
 
 	return subKey, nonce
 }
 
-// EncryptChunk encrypts a single plaintext chunk using the selected cipher suite.
+// deriveDualKeys splits a 32-byte chunk subkey into independent AES-GCM and XChaCha20 keys plus XChaCha nonce.
+func deriveDualKeys(key, nonce []byte) (key1, key2 [32]byte, xnonce [24]byte) {
+	h := hkdf.New(sha256.New, key, nil, []byte("dual-cipher-split"))
+	_, _ = io.ReadFull(h, key1[:])
+	_, _ = io.ReadFull(h, key2[:])
+
+	h2 := hkdf.New(sha256.New, key, nonce, []byte("xchacha-nonce"))
+	_, _ = io.ReadFull(h2, xnonce[:])
+	return key1, key2, xnonce
+}
+
+// EncryptChunk encrypts a single plaintext chunk into a newly allocated ciphertext slice.
 func EncryptChunk(suite uint8, key []byte, nonce []byte, plaintext []byte, aad []byte) ([]byte, error) {
 	switch suite {
 	case CipherAESGCM:
@@ -103,24 +112,67 @@ func EncryptChunk(suite uint8, key []byte, nonce []byte, plaintext []byte, aad [
 
 	case CipherDual:
 		// Dual encryption: AES-256-GCM then XChaCha20-Poly1305
-		h := hkdf.New(sha256.New, key, nil, []byte("dual-cipher-split"))
-		key1 := make([]byte, 32)
-		key2 := make([]byte, 32)
-		io.ReadFull(h, key1)
-		io.ReadFull(h, key2)
+		key1, key2, xnonce := deriveDualKeys(key, nonce)
+		defer clear(key1[:])
+		defer clear(key2[:])
 
-		// First layer: AES-GCM
-		block, _ := aes.NewCipher(key1)
-		aesgcm, _ := cipher.NewGCM(block)
+		block, err := aes.NewCipher(key1[:])
+		if err != nil {
+			return nil, err
+		}
+		aesgcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return nil, err
+		}
 		mid := aesgcm.Seal(nil, nonce, plaintext, aad)
 
-		// Second layer: XChaCha20-Poly1305
-		xchacha, _ := chacha20poly1305.NewX(key2)
-		xnonce := make([]byte, 24)
-		h2 := hkdf.New(sha256.New, key, nonce, []byte("xchacha-nonce"))
-		io.ReadFull(h2, xnonce)
+		xchacha, err := chacha20poly1305.NewX(key2[:])
+		if err != nil {
+			return nil, err
+		}
+		return xchacha.Seal(nil, xnonce[:], mid, aad), nil
 
-		return xchacha.Seal(nil, xnonce, mid, aad), nil
+	default:
+		return nil, fmt.Errorf("unsupported cipher suite: 0x%02x", suite)
+	}
+}
+
+// EncryptChunkInPlace encrypts plaintext directly into plaintext[:0] when spare tag capacity exists.
+// Callers must pass a buffer with at least 16 bytes (0x01) or 32 bytes (0x02) spare capacity and not reuse plaintext afterward.
+func EncryptChunkInPlace(suite uint8, key []byte, nonce []byte, plaintext []byte, aad []byte) ([]byte, error) {
+	switch suite {
+	case CipherAESGCM:
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		aesgcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return nil, err
+		}
+		return aesgcm.Seal(plaintext[:0], nonce, plaintext, aad), nil
+
+	case CipherDual:
+		// Dual encryption in-place: AES-256-GCM (+16B) then XChaCha20-Poly1305 (+16B)
+		key1, key2, xnonce := deriveDualKeys(key, nonce)
+		defer clear(key1[:])
+		defer clear(key2[:])
+
+		block, err := aes.NewCipher(key1[:])
+		if err != nil {
+			return nil, err
+		}
+		aesgcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return nil, err
+		}
+		mid := aesgcm.Seal(plaintext[:0], nonce, plaintext, aad)
+
+		xchacha, err := chacha20poly1305.NewX(key2[:])
+		if err != nil {
+			return nil, err
+		}
+		return xchacha.Seal(mid[:0], xnonce[:], mid, aad), nil
 
 	default:
 		return nil, fmt.Errorf("unsupported cipher suite: 0x%02x", suite)
@@ -142,26 +194,29 @@ func DecryptChunk(suite uint8, key []byte, nonce []byte, ciphertext []byte, aad 
 		return aesgcm.Open(nil, nonce, ciphertext, aad)
 
 	case CipherDual:
-		h := hkdf.New(sha256.New, key, nil, []byte("dual-cipher-split"))
-		key1 := make([]byte, 32)
-		key2 := make([]byte, 32)
-		io.ReadFull(h, key1)
-		io.ReadFull(h, key2)
+		key1, key2, xnonce := deriveDualKeys(key, nonce)
+		defer clear(key1[:])
+		defer clear(key2[:])
 
 		// Second layer first: XChaCha20-Poly1305
-		xchacha, _ := chacha20poly1305.NewX(key2)
-		xnonce := make([]byte, 24)
-		h2 := hkdf.New(sha256.New, key, nonce, []byte("xchacha-nonce"))
-		io.ReadFull(h2, xnonce)
-
-		mid, err := xchacha.Open(nil, xnonce, ciphertext, aad)
+		xchacha, err := chacha20poly1305.NewX(key2[:])
 		if err != nil {
-			return nil, fmt.Errorf("xchacha layer failed: %v", err)
+			return nil, err
+		}
+		mid, err := xchacha.Open(nil, xnonce[:], ciphertext, aad)
+		if err != nil {
+			return nil, fmt.Errorf("xchacha layer failed: %w", err)
 		}
 
 		// First layer: AES-GCM
-		block, _ := aes.NewCipher(key1)
-		aesgcm, _ := cipher.NewGCM(block)
+		block, err := aes.NewCipher(key1[:])
+		if err != nil {
+			return nil, err
+		}
+		aesgcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return nil, err
+		}
 		return aesgcm.Open(nil, nonce, mid, aad)
 
 	default:
@@ -185,24 +240,27 @@ func DecryptChunkInPlace(suite uint8, key []byte, nonce []byte, ciphertext []byt
 		return aesgcm.Open(ciphertext[:0], nonce, ciphertext, aad)
 
 	case CipherDual:
-		h := hkdf.New(sha256.New, key, nil, []byte("dual-cipher-split"))
-		key1 := make([]byte, 32)
-		key2 := make([]byte, 32)
-		io.ReadFull(h, key1)
-		io.ReadFull(h, key2)
+		key1, key2, xnonce := deriveDualKeys(key, nonce)
+		defer clear(key1[:])
+		defer clear(key2[:])
 
-		xchacha, _ := chacha20poly1305.NewX(key2)
-		xnonce := make([]byte, 24)
-		h2 := hkdf.New(sha256.New, key, nonce, []byte("xchacha-nonce"))
-		io.ReadFull(h2, xnonce)
-
-		mid, err := xchacha.Open(ciphertext[:0], xnonce, ciphertext, aad)
+		xchacha, err := chacha20poly1305.NewX(key2[:])
 		if err != nil {
-			return nil, fmt.Errorf("xchacha layer failed: %v", err)
+			return nil, err
+		}
+		mid, err := xchacha.Open(ciphertext[:0], xnonce[:], ciphertext, aad)
+		if err != nil {
+			return nil, fmt.Errorf("xchacha layer failed: %w", err)
 		}
 
-		block, _ := aes.NewCipher(key1)
-		aesgcm, _ := cipher.NewGCM(block)
+		block, err := aes.NewCipher(key1[:])
+		if err != nil {
+			return nil, err
+		}
+		aesgcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return nil, err
+		}
 		return aesgcm.Open(mid[:0], nonce, mid, aad)
 
 	default:

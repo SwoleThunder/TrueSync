@@ -16,13 +16,13 @@ import (
 )
 
 const (
-	keyfileVersion    = 1
-	keyfileAAD        = "truesync-keyfile-v1"
-	argon2Time        = uint32(3)
-	argon2MemoryKiB   = uint32(64 * 1024) // 64 MiB
-	argon2Threads     = uint8(4)
-	argon2KeyLen      = uint32(32)
-	minPassphraseLen  = 8
+	keyfileVersion   = 1
+	keyfileAAD       = "truesync-keyfile-v1"
+	argon2Time       = uint32(3)
+	argon2MemoryKiB  = uint32(64 * 1024) // 64 MiB
+	argon2Threads    = uint8(4)
+	argon2KeyLen     = uint32(32)
+	minPassphraseLen = 8
 )
 
 // Keyfile stores a passphrase-wrapped MasterKey using Argon2id + AES-256-GCM.
@@ -35,12 +35,18 @@ type Keyfile struct {
 	Salt       string    `json:"salt"`
 	Nonce      string    `json:"nonce"`
 	Ciphertext string    `json:"ciphertext"`
+	PepperSalt string    `json:"pepper_salt,omitempty"` // Optional random per-vault salt; empty falls back to LegacyPepperSalt
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // SealKeyfile wraps a 32-byte MasterKey with a user passphrase using Argon2id + AES-256-GCM.
 func SealKeyfile(masterKey MasterKey, passphrase string) (*Keyfile, error) {
+	return SealKeyfileWithPepperSalt(masterKey, passphrase, nil)
+}
+
+// SealKeyfileWithPepperSalt wraps a MasterKey and optionally records a per-vault pepper salt alongside it.
+func SealKeyfileWithPepperSalt(masterKey MasterKey, passphrase string, pepperSalt []byte) (*Keyfile, error) {
 	if len(masterKey) != 32 {
 		return nil, fmt.Errorf("invalid master key length: %d", len(masterKey))
 	}
@@ -70,6 +76,11 @@ func SealKeyfile(masterKey MasterKey, passphrase string) (*Keyfile, error) {
 	}
 	ct := gcm.Seal(nil, nonce, masterKey, []byte(keyfileAAD))
 
+	var encodedPepperSalt string
+	if len(pepperSalt) > 0 {
+		encodedPepperSalt = base64.StdEncoding.EncodeToString(pepperSalt)
+	}
+
 	now := time.Now().UTC()
 	return &Keyfile{
 		Version:    keyfileVersion,
@@ -80,9 +91,22 @@ func SealKeyfile(masterKey MasterKey, passphrase string) (*Keyfile, error) {
 		Salt:       base64.StdEncoding.EncodeToString(salt),
 		Nonce:      base64.StdEncoding.EncodeToString(nonce),
 		Ciphertext: base64.StdEncoding.EncodeToString(ct),
+		PepperSalt: encodedPepperSalt,
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}, nil
+}
+
+// PepperSaltBytes decodes the optional per-vault pepper salt, returning nil for legacy keyfiles.
+func (kf *Keyfile) PepperSaltBytes() ([]byte, error) {
+	if kf == nil || kf.PepperSalt == "" {
+		return nil, nil
+	}
+	salt, err := base64.StdEncoding.DecodeString(kf.PepperSalt)
+	if err != nil {
+		return nil, fmt.Errorf("corrupt keyfile pepper_salt: %w", err)
+	}
+	return salt, nil
 }
 
 // OpenKeyfile derives the Argon2id KEK from passphrase and unwraps the MasterKey.
