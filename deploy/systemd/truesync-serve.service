@@ -1,0 +1,26 @@
+[Unit]
+Description=TrueSync Zero-Knowledge Vault Server (Web UI & WebDAV)
+Documentation=https://github.com/zkvault/vault
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__TRUESYNC_USER__
+Group=__TRUESYNC_GROUP__
+WorkingDirectory=__TRUESYNC_DATA_DIR__
+EnvironmentFile=__TRUESYNC_CONFIG_DIR__/.env
+ExecStart=__TRUESYNC_BIN__ serve
+Restart=on-failure
+RestartSec=5s
+
+# Process hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=__TRUESYNC_DATA_DIR__ __TRUESYNC_SYNC_DIR__
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
