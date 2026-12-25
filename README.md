@@ -6,26 +6,8 @@ The **CLI** is the primary advanced interface, with a continuous bidirectional s
 
 ---
 
-## Key Features
+## Quickstart
 
-* **Client-Side ZKV1 Format:** Authenticated chunked streaming encryption with per-file random 256-bit keys and salts.
-  * `0x01` **AES-256-GCM** (hardware AES-NI accelerated)
-  * `0x02` **Dual-Cipher Cascade** (AES-256-GCM + XChaCha20-Poly1305)
-* **Zero-Knowledge Metadata:** Files are stored in S3 under random opaque keys (`obj-<32-hex>.zkv`). Real paths, folders, and favorites live exclusively inside an encrypted `manifest.zkv` container.
-* **Bidirectional Multi-Device Sync (`sync` & `watch`):** 3-way merge across local state, local directory, and remote `manifest.zkv` with automatic delete propagation and zero-data-loss `.conflict-<timestamp>` preservation.
-* **In-Place File Locking:** Lock or unlock standalone files with `lock` / `unlock` and optional `--remove` cleanup.
-* **WebDAV & Embedded Browser UI (`serve`):** Stream large media uploads/downloads (with HTTP `206 Partial Content` video seeking), browse directories, manage favorites/copies/renames, mount `/dav/` in your OS file manager, and inspect raw S3 `ZKV1` ciphertext headers live.
-* **S3-Compatible & Plug-and-Play:** Works with AWS S3, Cloudflare R2, Backblaze B2, or the bundled local **RustFS** container via `.env`.
+Configure `.env` for your storage backend (for the bundled local RustFS container, set `STORAGE_PROVIDER=s3`, `S3_ENDPOINT=s3:9000`, `S3_BUCKET=truesync`, `S3_USE_SSL=false`, `S3_ACCESS_KEY`, and `S3_SECRET_KEY`), then run:
 
----
-
-## Multi-Core Benchmark
-
-Measured on a 20-thread workstation (`vault benchmark`):
-
-| Cipher Suite | Encrypt | Decrypt | 64 MiB Round-Trip |
-| :--- | :---: | :---: | :---: |
-| `0x01` AES-256-GCM | 4,128 MB/s | 5,602 MB/s | 27 ms |
-| `0x02` Dual-Cipher | 2,936 MB/s | 3,468 MB/s | 40 ms |
-
----
+```bash
