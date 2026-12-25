@@ -51,3 +51,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - Upgraded GitHub Actions `checkout` and `setup-go` workflows to v6 for Node 24 support.
+
+[Unreleased]: https://github.com/SwoleThunder/TrueSync/compare/v0.4.0...HEAD
+[v0.4.0]: https://github.com/SwoleThunder/TrueSync/compare/v0.3.1...v0.4.0
+[v0.3.1]: https://github.com/SwoleThunder/TrueSync/compare/v0.3.0...v0.3.1
+[v0.3.0]: https://github.com/SwoleThunder/TrueSync/releases/tag/v0.3.0
