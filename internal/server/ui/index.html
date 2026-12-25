@@ -1302,6 +1302,10 @@
 
     async function uploadQueue(tasks, targetFolder) {
       if (!tasks.length) return;
+      if (state.view !== 'files') {
+        setStatus('Switch to All Files or a folder before uploading.', true);
+        return;
+      }
       const bar = $('transferBar');
       bar.classList.add('active');
 
@@ -1382,40 +1386,70 @@
     async function collectEntryTasks(entry, prefix = '') {
       const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isFile) {
-        const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
-        return [{ kind: 'file', relPath, file }];
+        try {
+          const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+          return file ? [{ kind: 'file', relPath, file }] : [];
+        } catch (_) {
+          return [];
+        }
       }
       if (entry.isDirectory) {
-        const children = await readAllDirEntries(entry.createReader());
-        let tasks = [{ kind: 'dir', relPath }];
-        for (const child of children) tasks = tasks.concat(await collectEntryTasks(child, relPath));
-        return tasks;
+        try {
+          const children = await readAllDirEntries(entry.createReader());
+          let tasks = [{ kind: 'dir', relPath }];
+          for (const child of children) tasks = tasks.concat(await collectEntryTasks(child, relPath));
+          return tasks;
+        } catch (_) {
+          return [];
+        }
       }
       return [];
     }
 
     function captureDropPayload(dt) {
+      if (!dt) return { entries: [], files: [], types: [] };
       const entries = [];
+      const files = [];
+      const seen = new Set();
+      const addFile = f => {
+        if (!f) return;
+        const key = `${f.webkitRelativePath || f.name}|${f.size}|${f.lastModified}`;
+        if (!seen.has(key)) { seen.add(key); files.push(f); }
+      };
       if (dt.items && dt.items.length) {
         for (let i = 0; i < dt.items.length; i++) {
           const item = dt.items[i];
-          if (item.kind === 'file' && typeof item.webkitGetAsEntry === 'function') {
-            const entry = item.webkitGetAsEntry();
-            if (entry) entries.push(entry);
+          if (item.kind !== 'file') continue;
+          if (typeof item.webkitGetAsEntry === 'function') {
+            try {
+              const entry = item.webkitGetAsEntry();
+              if (entry) entries.push(entry);
+            } catch (_) {}
+          }
+          if (typeof item.getAsFile === 'function') {
+            try {
+              addFile(item.getAsFile());
+            } catch (_) {}
           }
         }
       }
-      return { entries, files: Array.from(dt.files || []) };
+      Array.from(dt.files || []).forEach(addFile);
+      return { entries, files, types: Array.from(dt.types || []) };
     }
 
     async function processCapturedDrop(payload, targetFolder) {
       let tasks = [];
       if (payload.entries.length > 0) {
         for (const entry of payload.entries) tasks = tasks.concat(await collectEntryTasks(entry));
-      } else if (payload.files.length > 0) {
+      }
+      if (!tasks.length && payload.files.length > 0) {
         tasks = payload.files.map(f => ({ kind: 'file', relPath: f.webkitRelativePath || f.name, file: f }));
       }
-      if (!tasks.length) { setStatus('No uploadable files detected in drop', true); return; }
+      if (!tasks.length) {
+        const hint = payload.types && payload.types.length ? ` (drop types: ${payload.types.join(', ')})` : '';
+        setStatus(`No uploadable files detected in drop${hint}`, true);
+        return;
+      }
       await uploadQueue(tasks, targetFolder);
     }
 
@@ -1569,7 +1603,12 @@
     });
 
     // Preview Modal
+    let previewAbortCtrl = null;
+    const TEXT_PREVIEW_EXTS = new Set(['md','go','py','js','ts','tsx','jsx','sh','bash','zsh','yml','yaml','toml','ini','conf','cfg','csv','tsv','log','txt','env','sql','html','htm','css','scss','json','xml','rs','c','h','cpp','hpp','java','kt','rb','php','dockerfile','gitignore']);
+    const MAX_TEXT_PREVIEW_BYTES = 256 * 1024;
+
     async function openPreview(filePath) {
+      if (previewAbortCtrl) { previewAbortCtrl.abort(); previewAbortCtrl = null; }
       const entry = state.files.find(f => f.path === filePath);
       const enc = encodeURIComponent(filePath);
       const inlineUrl = `/api/download?path=${enc}&inline=1`;
@@ -1579,23 +1618,37 @@
       $('previewBody').innerHTML = '<div class="dim">Decrypting...</div>';
       $('previewModal').showModal();
 
-      const ext = filePath.split('.').pop().toLowerCase();
-      if (['png','jpg','jpeg','gif','webp','svg','bmp'].includes(ext)) { $('previewBody').innerHTML = `<img src="${inlineUrl}" alt="${escapeHtml(filePath)}" />`; return; }
+      const baseName = baseOf(filePath).toLowerCase();
+      const dot = baseName.lastIndexOf('.');
+      const ext = dot > 0 ? baseName.slice(dot + 1) : baseName;
+      if (['png','jpg','jpeg','gif','webp','svg','bmp','avif','ico'].includes(ext)) { $('previewBody').innerHTML = `<img src="${inlineUrl}" alt="${escapeHtml(filePath)}" decoding="async" />`; return; }
       if (ext === 'pdf') { $('previewBody').innerHTML = `<iframe src="${inlineUrl}" style="width:100%;height:64vh;border:none;"></iframe>`; return; }
-      if (['mp4','webm','mov'].includes(ext)) { $('previewBody').innerHTML = `<video src="${inlineUrl}" controls autoplay style="width:100%;max-height:64vh;background:#000;"></video>`; return; }
-      if (['mp3','wav','ogg','flac','m4a'].includes(ext)) { $('previewBody').innerHTML = `<audio src="${inlineUrl}" controls style="width:100%;"></audio>`; return; }
+      if (['mp4','webm','mov','mkv','m4v'].includes(ext)) { $('previewBody').innerHTML = `<video src="${inlineUrl}" controls autoplay preload="metadata" style="width:100%;max-height:64vh;background:#000;"></video>`; return; }
+      if (['mp3','wav','ogg','flac','m4a','aac','opus'].includes(ext)) { $('previewBody').innerHTML = `<audio src="${inlineUrl}" controls preload="metadata" style="width:100%;"></audio>`; return; }
 
-      const res = await fetch(inlineUrl);
-      if (!res.ok) { $('previewBody').innerHTML = '<div class="dim">Unable to preview file.</div>'; return; }
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (ct.startsWith('text/') || ct.includes('json') || ct.includes('xml') || ct.includes('javascript') || ['md','go','py','js','ts','tsx','sh','yml','yaml','toml','ini','conf','csv','log','txt','env','sql','html','css'].includes(ext)) {
-        $('previewBody').innerHTML = `<pre>${escapeHtml(await res.text())}</pre>`;
-      } else {
+      if (!TEXT_PREVIEW_EXTS.has(ext)) {
         $('previewBody').innerHTML = '<div class="dim">Binary file — use Download above to save a decrypted copy.</div>';
+        return;
+      }
+
+      const ctrl = new AbortController();
+      previewAbortCtrl = ctrl;
+      try {
+        const headers = entry && entry.size > MAX_TEXT_PREVIEW_BYTES ? { Range: `bytes=0-${MAX_TEXT_PREVIEW_BYTES - 1}` } : {};
+        const res = await fetch(inlineUrl, { headers, signal: ctrl.signal });
+        if (!res.ok) { $('previewBody').innerHTML = '<div class="dim">Unable to preview file.</div>'; return; }
+        const text = await res.text();
+        if (ctrl.signal.aborted) return;
+        const truncated = entry && entry.size > MAX_TEXT_PREVIEW_BYTES
+          ? `<div class="dim" style="margin-bottom:8px;">Showing first ${formatBytes(MAX_TEXT_PREVIEW_BYTES)} of ${formatBytes(entry.size)} — use Download for the full file.</div>`
+          : '';
+        $('previewBody').innerHTML = `${truncated}<pre>${escapeHtml(text)}</pre>`;
+      } catch (err) {
+        if (!ctrl.signal.aborted) $('previewBody').innerHTML = '<div class="dim">Unable to preview file.</div>';
       }
     }
-    $('previewCloseBtn').addEventListener('click', () => { $('previewBody').innerHTML = ''; $('previewModal').close(); });
-    $('previewModal').addEventListener('close', () => { $('previewBody').innerHTML = ''; });
+    $('previewCloseBtn').addEventListener('click', () => { if (previewAbortCtrl) { previewAbortCtrl.abort(); previewAbortCtrl = null; } $('previewBody').innerHTML = ''; $('previewModal').close(); });
+    $('previewModal').addEventListener('close', () => { if (previewAbortCtrl) { previewAbortCtrl.abort(); previewAbortCtrl = null; } $('previewBody').innerHTML = ''; });
 
     // Navigation & Interactions
     $('brandHome').addEventListener('click', () => {
@@ -1711,13 +1764,17 @@
     });
 
     window.addEventListener('dragenter', e => {
-      if (state.dragRowPath || state.view === 'settings') return;
+      if (state.dragRowPath || state.view !== 'files') return;
       e.preventDefault();
       state.dragDepth++;
       $('dropTargetLabel').textContent = `Target: /${state.cwd}`;
       $('dropOverlay').classList.add('active');
     });
-    window.addEventListener('dragover', e => { if (state.dragRowPath) return; e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'; });
+    window.addEventListener('dragover', e => {
+      if (state.dragRowPath) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = state.view === 'files' ? 'copy' : 'none';
+    });
     window.addEventListener('dragleave', () => {
       if (state.dragRowPath) return;
       state.dragDepth = Math.max(0, state.dragDepth - 1);
@@ -1726,7 +1783,10 @@
     window.addEventListener('drop', async e => {
       if (state.dragRowPath) return;
       e.preventDefault(); state.dragDepth = 0; $('dropOverlay').classList.remove('active');
-      if (state.view === 'settings') return;
+      if (state.view !== 'files') {
+        setStatus('Switch to All Files or a folder to upload files.', true);
+        return;
+      }
       await processCapturedDrop(captureDropPayload(e.dataTransfer), state.cwd);
     });
 

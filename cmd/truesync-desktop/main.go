@@ -18,9 +18,12 @@ import (
 )
 
 func main() {
-	// Keep DMABuf disabled by default on hybrid Intel/NVIDIA Linux GPUs unless explicitly overridden.
+	// Keep DMABuf and accelerated compositing disabled by default on hybrid Linux GPUs unless overridden.
 	if _, exists := os.LookupEnv("WEBKIT_DISABLE_DMABUF_RENDERER"); !exists {
 		_ = os.Setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+	}
+	if _, exists := os.LookupEnv("WEBKIT_DISABLE_COMPOSITING_MODE"); !exists {
+		_ = os.Setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
 	}
 
 	rt, err := startDesktopRuntime()
@@ -47,6 +50,13 @@ func main() {
 		AssetServer: &assetserver.Options{
 			Handler: desktopBootstrapHandler(title, rt.listenURL),
 		},
+		DragAndDrop: &options.DragAndDrop{
+			EnableFileDrop:     true,
+			DisableWebViewDrop: false,
+		},
+		OnStartup: func(ctx context.Context) {
+			rt.attachFileDrop(ctx)
+		},
 		OnShutdown: func(ctx context.Context) {
 			rt.shutdown(ctx)
 		},
@@ -62,16 +72,16 @@ func main() {
 	}
 }
 
-// resolveDesktopGPUPolicy defaults to OnDemand so WebKitGTK accelerates video frames without
-// forcing software CPU rendering (override via DESKTOP_GPU_POLICY=never|ondemand|always).
+// resolveDesktopGPUPolicy defaults to Never on Linux WebKitGTK to prevent 3GB+ compositing hangs
+// when previewing images or videos (override via DESKTOP_GPU_POLICY=never|ondemand|always).
 func resolveDesktopGPUPolicy() linux.WebviewGpuPolicy {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("DESKTOP_GPU_POLICY"))) {
 	case "always":
 		return linux.WebviewGpuPolicyAlways
-	case "never":
-		return linux.WebviewGpuPolicyNever
-	default:
+	case "ondemand":
 		return linux.WebviewGpuPolicyOnDemand
+	default:
+		return linux.WebviewGpuPolicyNever
 	}
 }
 

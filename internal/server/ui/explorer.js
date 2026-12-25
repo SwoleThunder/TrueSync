@@ -50,7 +50,7 @@
 
   function materialIconForFolder(dirPath, isExpanded) {
     const name = baseOf(dirPath).toLowerCase();
-    let color = '#64b5f6'; // Material blue default
+    let color = '#64b5f6';
     if (/^(photos?|pictures?|images?|img|gallery|camera|screenshots?)$/.test(name)) color = '#26a69a';
     else if (/^(videos?|movies?|media|films?|clips?)$/.test(name)) color = '#ef5350';
     else if (/^(music|audio|podcasts?|songs?)$/.test(name)) color = '#ab47bc';
@@ -74,7 +74,6 @@
     const name = baseOf(filePath).toLowerCase();
     const ext = extOf(filePath);
 
-    // Exact filename matches (Dockerfile, Makefile, .env, go.mod, etc.)
     if (name === 'dockerfile' || name.startsWith('dockerfile.') || name.includes('docker-compose') || name === '.dockerignore') {
       return matBadge('#2496ed', 'DK', 7.2);
     }
@@ -85,7 +84,6 @@
     if (name === 'license' || name === 'license.md') return matBadge('#ffca28', 'LIC', 6.3);
     if (name === 'readme.md') return matBadge('#42a5f5', 'MD', 7.2);
 
-    // Media
     if (IMAGE_EXTS.has(ext)) {
       return matGlyph('#26a69a',
         '<rect x="3" y="4" width="18" height="16" rx="2" fill="__C__" opacity="0.2" stroke="__C__" stroke-width="1.7"/>' +
@@ -107,7 +105,6 @@
       );
     }
 
-    // Documents & Office
     if (ext === 'pdf') return matBadge('#f44336', 'PDF', 6.2);
     if (ext === 'doc' || ext === 'docx' || ext === 'odt' || ext === 'rtf') return matBadge('#42a5f5', 'DOC', 6.0);
     if (ext === 'xls' || ext === 'xlsx' || ext === 'ods' || ext === 'csv' || ext === 'tsv') return matBadge('#66bb6a', 'XLS', 6.2);
@@ -115,7 +112,6 @@
     if (ext === 'md' || ext === 'mdx') return matBadge('#42a5f5', 'MD', 7.2);
     if (ext === 'txt' || ext === 'log') return matBadge('#90a4ae', 'TXT', 6.1);
 
-    // Archives & Disk Images
     if (['zip', 'tar', 'gz', 'tgz', '7z', 'rar', 'bz2', 'xz', 'zst'].includes(ext)) {
       return matGlyph('#ffa726',
         '<rect x="4" y="3" width="16" height="18" rx="2" fill="__C__" opacity="0.2" stroke="__C__" stroke-width="1.7"/>' +
@@ -123,7 +119,6 @@
       );
     }
 
-    // Encrypted / Keys / Certificates
     if (['key', 'zkv', 'pem', 'crt', 'cer', 'pub', 'gpg', 'age', 'kdbx'].includes(ext)) {
       return matGlyph('#ffca28',
         '<circle cx="8.5" cy="12" r="3.8" fill="__C__" opacity="0.22" stroke="__C__" stroke-width="1.8"/>' +
@@ -131,7 +126,6 @@
       );
     }
 
-    // Code & Config (Material Icon Theme palette)
     if (ext === 'js' || ext === 'mjs' || ext === 'cjs') return matBadge('#ffca28', 'JS', 7.6);
     if (ext === 'jsx') return matBadge('#4fc3f7', 'JSX', 6.0);
     if (ext === 'ts') return matBadge('#42a5f5', 'TS', 7.6);
@@ -164,7 +158,6 @@
       return matBadge('#78909c', 'BIN', 6.2);
     }
 
-    // Default clean Material document icon
     return matGlyph('#90a4ae',
       '<path d="M6 2.5h8.5L19 7v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1z" fill="__C__" opacity="0.16" stroke="__C__" stroke-width="1.6"/>' +
       '<path d="M14.5 2.5V7H19" stroke="__C__" stroke-width="1.5"/>'
@@ -196,7 +189,6 @@
   let previewMediaIndex = -1;
   let previewRenderSeq = 0;
 
-  // Separate expand sets for sidebar tree and main file area tree
   const expandedSidebarDirs = new Set((() => {
     try { return JSON.parse(sessionStorage.getItem('truesync_sidebar_dirs') || '[]'); } catch (_) { return []; }
   })());
@@ -211,7 +203,6 @@
     const style = document.createElement('style');
     style.id = 'ts-explorer-styles';
     style.textContent = `
-      /* Material-style file & folder icon sizing */
       .ts-mat-icon {
         width: 17px;
         height: 17px;
@@ -224,7 +215,6 @@
         height: 15px;
       }
 
-      /* Simplify top bar: collapse Upload & New Folder into the single 3-dot menu */
       #uploadMenuBtn, #newFolderBtn { display: none !important; }
 
       #tsTopMenuBtn {
@@ -238,7 +228,6 @@
         background: var(--accent-subtle);
       }
 
-      /* Inline multi-select bar shown when Multi-Select mode is active */
       #tsSelectBar {
         display: none;
         align-items: center;
@@ -261,7 +250,6 @@
       }
       #tsSelectBar .btn { height: 28px; font-size: 12.5px; padding: 0 9px; }
 
-      /* Highlight-only multi-select rows (zero checkboxes) */
       #listingBody tr.ts-selected {
         background: var(--accent-subtle) !important;
         box-shadow: inset 3px 0 0 var(--accent);
@@ -271,7 +259,6 @@
         user-select: none;
       }
 
-      /* Linux-style collapsible arrows (both sidebar & main file area) */
       .ts-tree-row {
         display: flex;
         align-items: center;
@@ -339,8 +326,6 @@
         white-space: nowrap;
       }
 
-      /* Preview Modal Carousel Left/Right Arrows */
-      #previewModal { position: relative; }
       #tsPreviewStage {
         position: relative;
         display: flex;
@@ -354,6 +339,15 @@
         width: 100%;
         height: 100%;
         overflow: auto;
+      }
+      #tsPreviewStage > #previewBody img {
+        display: block;
+        max-width: 100%;
+        max-height: 64vh;
+        width: auto;
+        height: auto;
+        margin: 0 auto;
+        object-fit: contain;
       }
       .ts-nav-arrow {
         position: absolute;
@@ -405,7 +399,6 @@
     const btnGroup = refreshBtn?.parentNode;
     if (!btnGroup) return;
 
-    // Unified 3-dot top menu button (Upload Files, Upload Folder, New Folder, Multi-Select)
     if (!$('tsTopMenuBtn')) {
       const topBtn = document.createElement('button');
       topBtn.type = 'button';
@@ -424,7 +417,6 @@
       });
     }
 
-    // Inline multi-select actions bar (appears right next to Refresh when active)
     if (!$('tsSelectBar')) {
       const bar = document.createElement('div');
       bar.id = 'tsSelectBar';
@@ -445,7 +437,6 @@
       $('tsSelDoneBtn').addEventListener('click', exitMultiSelect);
     }
 
-    // Top 3-dot dropdown menu
     if (!$('tsTopPopMenu')) {
       const menu = document.createElement('div');
       menu.id = 'tsTopPopMenu';
@@ -457,6 +448,13 @@
         if (!item) return;
         const act = item.dataset.topAct;
         closeTopMenu();
+        if (act === 'upload-files' || act === 'upload-folder' || act === 'new-folder') {
+          if (ui().state?.view !== 'files') {
+            const st = $('statusLine');
+            if (st) { st.textContent = 'Switch to All Files or a folder to upload or create folders.'; st.style.color = 'var(--danger)'; }
+            return;
+          }
+        }
         if (act === 'upload-files') $('fileInput')?.click();
         else if (act === 'upload-folder') $('folderInput')?.click();
         else if (act === 'new-folder') $('newFolderBtn')?.click();
@@ -467,7 +465,6 @@
       });
     }
 
-    // Bulk Move / Copy destination modal
     if (!$('bulkMoveModal')) {
       const dlg = document.createElement('dialog');
       dlg.id = 'bulkMoveModal';
@@ -501,11 +498,9 @@
       $('bulkCopyHereBtn').addEventListener('click', () => runBulkTransfer('copy'));
     }
 
-    // Capture-phase listener on #listingBody for inline folder arrows, highlight selection, and autoplay media preview
     const tbody = $('listingBody');
     if (tbody) {
       tbody.addEventListener('click', e => {
-        // 1. Main table folder expand/collapse arrow toggles inline children without navigating
         const arrow = e.target.closest('.ts-main-arrow');
         if (arrow) {
           e.preventDefault();
@@ -524,7 +519,6 @@
         const path = row.dataset.path;
         if (!path) return;
 
-        // 2. Highlight-based multi-select (either active Multi-Select mode or Ctrl/Cmd/Shift click)
         const modifierSelect = e.ctrlKey || e.metaKey || (e.shiftKey && selectedPaths.size > 0);
         if (multiSelectMode || modifierSelect) {
           e.preventDefault();
@@ -555,7 +549,6 @@
           return;
         }
 
-        // 3. Intercept direct media file clicks so both photos and videos use our autoplay preview carousel
         if (row.dataset.type === 'file' && isMediaFile(path)) {
           e.preventDefault();
           e.stopPropagation();
@@ -582,10 +575,12 @@
 
   function openTopMenu(anchorBtn) {
     const menu = $('tsTopPopMenu');
+    const inFiles = ui().state?.view === 'files';
+    const dis = inFiles ? '' : 'disabled style="opacity:0.45;cursor:not-allowed;" title="Switch to All Files to upload"';
     menu.innerHTML = `
-      <button class="menu-item" data-top-act="upload-files">${UI_ICONS.uploadFile} Upload Files</button>
-      <button class="menu-item" data-top-act="upload-folder">${UI_ICONS.uploadFolder} Upload Folder</button>
-      <button class="menu-item" data-top-act="new-folder">${UI_ICONS.newFolder} New Folder</button>
+      <button class="menu-item" data-top-act="upload-files" ${dis}>${UI_ICONS.uploadFile} Upload Files</button>
+      <button class="menu-item" data-top-act="upload-folder" ${dis}>${UI_ICONS.uploadFolder} Upload Folder</button>
+      <button class="menu-item" data-top-act="new-folder" ${dis}>${UI_ICONS.newFolder} New Folder</button>
       <div class="menu-sep"></div>
       <button class="menu-item" data-top-act="multi-select">${UI_ICONS.select} ${multiSelectMode ? 'Exit Multi-Select' : 'Multi-Select'}</button>
     `;
@@ -920,7 +915,6 @@
 
     const allowTreeExpand = Boolean(st && st.view === 'files' && !(st.search || '').trim());
 
-    // Disconnect observer around DOM mutations so nested row insertions never re-trigger loops.
     listingObserver?.disconnect();
     try {
       tbody.querySelectorAll('tr[data-ts-nested="1"]').forEach(el => el.remove());
@@ -961,7 +955,6 @@
         const itemPath = tr.dataset.path || '';
         const isExp = allowTreeExpand && isDir && folderHasAnyChild(itemPath) && expandedMainDirs.has(itemPath);
 
-        // Apply Material-style file or folder icon
         replaceRowIcon(nameCell, isDir ? materialIconForFolder(itemPath, isExp) : materialIconForFile(itemPath));
 
         if (!allowTreeExpand) return;
@@ -1092,7 +1085,7 @@
   }
 
   // =========================================================================
-  // 4. PHOTO & VIDEO PREVIEW CAROUSEL (AUTOPLAY + SAFE TEARDOWN)
+  // 4. PHOTO & VIDEO PREVIEW CAROUSEL (AUTOPLAY + BOUNDED MEMORY PRELOAD)
   // =========================================================================
 
   function setupPreviewCarousel() {
@@ -1167,6 +1160,7 @@
       try {
         el.pause();
         el.autoplay = false;
+        el.removeAttribute('src');
       } catch (_) {}
     });
     container.replaceChildren();
@@ -1261,6 +1255,7 @@
       const ext = extOf(filePath);
       if (IMAGE_EXTS.has(ext)) {
         const img = document.createElement('img');
+        img.decoding = 'async';
         img.src = inlineUrl;
         img.alt = filePath;
         body.replaceChildren(img);
@@ -1271,7 +1266,8 @@
         video.controls = true;
         video.autoplay = true;
         video.playsInline = true;
-        video.preload = 'auto';
+        // Use metadata preload so WebKitGTK streams on demand instead of buffering multi-GB files into RAM.
+        video.preload = 'metadata';
         video.style.width = '100%';
         video.style.maxHeight = '64vh';
         video.style.background = '#000';
@@ -1287,7 +1283,7 @@
         const audio = document.createElement('audio');
         audio.controls = true;
         audio.autoplay = true;
-        audio.preload = 'auto';
+        audio.preload = 'metadata';
         audio.style.width = '100%';
         audio.src = inlineUrl;
         body.replaceChildren(audio);
@@ -1307,15 +1303,17 @@
         return;
       }
 
+      if (!TEXT_EXTS.has(ext)) {
+        body.innerHTML = '<div class="dim">Binary file — use Download above to save a decrypted copy.</div>';
+        return;
+      }
       body.innerHTML = '<div class="dim">Decrypting...</div>';
-      fetch(inlineUrl)
+      const maxBytes = 256 * 1024;
+      const headers = entry && entry.size > maxBytes ? { Range: `bytes=0-${maxBytes - 1}` } : {};
+      fetch(inlineUrl, { headers })
         .then(res => {
           if (!res.ok) throw new Error('Unable to preview file.');
-          const ct = (res.headers.get('content-type') || '').toLowerCase();
-          if (ct.startsWith('text/') || ct.includes('json') || ct.includes('xml') || ct.includes('javascript') || TEXT_EXTS.has(ext)) {
-            return res.text().then(txt => ({ isText: true, txt }));
-          }
-          return { isText: false };
+          return res.text().then(txt => ({ isText: true, txt }));
         })
         .then(r => {
           if (seq !== previewRenderSeq || !modal.open) return;
