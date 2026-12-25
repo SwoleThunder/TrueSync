@@ -1,3 +1,6 @@
+<img width="1475" height="976" alt="Screenshot_20261224_232208" src="https://github.com/user-attachments/assets/1bda9575-b5f0-49f4-8342-655c7a6cf3a1" />
+<img width="1475" height="976" alt="Screenshot_20261224_232208" src="https://github.com/user-attachments/assets/e344e9a2-706d-47a1-a522-2488191e8b2f" />
+<img width="1475" height="976" alt="Screenshot_20261224_232208" src="https://github.com/user-attachments/assets/2c800027-89c0-45be-8045-b85d5ec8efb0" />
 # TrueSync
 
 TrueSync is a lightweight, high-performance, container-first **Zero-Knowledge Encryption Vault** written in Go. Every file, directory name, and folder structure is encrypted client-side using the versioned **ZKV1** format before it ever touches cloud or local object storage.
@@ -26,6 +29,9 @@ Open `http://127.0.0.1:8080` to complete setup or unlock your vault in the brows
 ---
 
 ## Screenshots
+<img width="1475" height="976" alt="Screenshot_20261224_232208" src="https://github.com/user-attachments/assets/e63b1daa-a180-459e-b653-c5ee58999331" />
+<img width="1473" height="979" alt="Screenshot_20261224_232341" src="https://github.com/user-attachments/assets/ef1ac0a9-fcdd-44b0-b22f-aac082d1879e" />
+<img width="1477" height="980" alt="Screenshot_20261224_232716" src="https://github.com/user-attachments/assets/2809a071-783f-48c7-ba65-d288453f6b10" />
 
 <!-- TODO: add GIF of browser UI (`serve`) browsing directories and streaming an encrypted video -->
 <!-- TODO: add screenshot of the Live Analytics and benchmark panel in Settings -->
