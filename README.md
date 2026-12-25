@@ -1,6 +1,3 @@
-<img width="1475" height="976" alt="Screenshot_20261224_232208" src="https://github.com/user-attachments/assets/1bda9575-b5f0-49f4-8342-655c7a6cf3a1" />
-<img width="1475" height="976" alt="Screenshot_20261224_232208" src="https://github.com/user-attachments/assets/e344e9a2-706d-47a1-a522-2488191e8b2f" />
-<img width="1475" height="976" alt="Screenshot_20261224_232208" src="https://github.com/user-attachments/assets/2c800027-89c0-45be-8045-b85d5ec8efb0" />
 # TrueSync
 
 TrueSync is a lightweight, high-performance, container-first **Zero-Knowledge Encryption Vault** written in Go. Every file, directory name, and folder structure is encrypted client-side using the versioned **ZKV1** format before it ever touches cloud or local object storage.
